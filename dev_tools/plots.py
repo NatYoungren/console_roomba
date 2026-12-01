@@ -57,7 +57,6 @@ def _grid(ax):
     ax.grid(True, alpha=0.25)
 
 
-# --- raw data --------------------------------------------------------------------------
 def plot_money(c):
     fig, (a, b) = plt.subplots(2, 1, figsize=(11, 7), sharex=True,
                                gridspec_kw={"height_ratios": [3, 1]})
@@ -177,7 +176,6 @@ def plot_touches(c):
     c.save(fig, "07_touches.png", "Touch statistics")
 
 
-# --- derived ---------------------------------------------------------------------------
 def plot_room_durations(c):
     rooms = c.s["rooms"]
     x = np.arange(len(rooms))

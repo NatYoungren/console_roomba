@@ -81,7 +81,6 @@ class App:
         self.pairs = {}
         self._init_colors()
 
-    # --- setup ---------------------------------------------------------------------
     def _init_colors(self):
         self.has_color = False
         try:
@@ -119,7 +118,6 @@ class App:
             return self.pairs[name] | extra.get(name, 0)
         return mono
 
-    # --- helpers -------------------------------------------------------------------
     def put(self, y, x, text, attr=0):
         h, w = self.stdscr.getmaxyx()
         if y < 0 or y >= h or x >= w:
@@ -148,7 +146,6 @@ class App:
         h, w = self.stdscr.getmaxyx()
         self.put(h - 1, 0, text.ljust(w - 1), self.attr("accent", curses.A_REVERSE) | curses.A_REVERSE)
 
-    # --- input ---------------------------------------------------------------------
     def handle_key(self, key):
         if key == -1 or key == curses.KEY_RESIZE:
             return
@@ -200,7 +197,6 @@ class App:
         if key in BACK_KEYS:
             self.screen = self.help_return
 
-    # --- shop ----------------------------------------------------------------------
     SHOP_TABS = ["Roombas", "Upgrades", "Rooms"]
 
     def shop_items(self):
@@ -229,7 +225,6 @@ class App:
             _, msg = self.game.buy(items[self.shop_sel], self._terminal_room_size())
             self.flash(msg, 3.0)
 
-    # --- settings ------------------------------------------------------------------
     def settings_rows(self):
         s = self.game.settings
         rows = [
@@ -266,7 +261,6 @@ class App:
         idx = min(range(len(choices)), key=lambda i: abs(choices[i] - current))
         setattr(s, attr, choices[(idx + step) % len(choices)])
 
-    # --- drawing -------------------------------------------------------------------
     def draw(self):
         self.stdscr.erase()
         {"room": self._draw_room, "shop": self._draw_shop,
@@ -414,7 +408,6 @@ class App:
             self.put(1 + i, 2, line, self.attr("accent", curses.A_BOLD) if line.isupper() else 0)
         self.hint_bar("[Esc/?] Back")
 
-    # --- main loop -----------------------------------------------------------------
     def run(self):
         try:
             curses.curs_set(0)

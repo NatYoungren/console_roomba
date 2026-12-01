@@ -67,7 +67,6 @@ def simulate(order, tiles, duration=3600.0, dt=DT, trace=None, naive=False, eff=
     t = 0.0
     while t < duration - 1e-9:
         step = min(dt, duration - t)
-        # purchases (room first, then the next item in order)
         while True:
             thr = G.progress_threshold(level_time)
             if (room < G.MAX_ROOM_LEVEL and mean / G.MAX_GRIME < thr
@@ -122,7 +121,6 @@ def simulate(order, tiles, duration=3600.0, dt=DT, trace=None, naive=False, eff=
             "purchase_times": times, "room_times": room_times}
 
 
-# --- order search ----------------------------------------------------------------------
 BASE_COUNTS = {G.ROOMBA: G.MAX_ROOMBAS - 1, G.SPEED: G.SPEED_MAX_LEVEL, G.POWER: G.POWER_MAX_LEVEL}
 
 

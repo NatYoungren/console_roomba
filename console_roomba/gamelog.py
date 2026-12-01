@@ -49,7 +49,7 @@ class GameLogger:
         self.directory = directory
         self.debug = debug
         self.offline = offline      # {"elapsed", "earned", "effective"} or None
-        self.prefix = prefix        # prepended to the log file name (e.g. "sim1_seed1_wh131-50_")
+        self.prefix = prefix        # e.g. "sim1_seed1_wh131-50_"
         self.meta = meta            # extra info for session_start (e.g. simulation parameters)
         self.path = None
         self.error = None
@@ -58,7 +58,6 @@ class GameLogger:
         self._prev = None
         self._last_play = 0.0
 
-    # --- lifecycle ---------------------------------------------------------------------
     def start(self):
         try:
             os.makedirs(self.directory, exist_ok=True)
@@ -97,7 +96,6 @@ class GameLogger:
         self._file.close()
         self._file = None
 
-    # --- recording ---------------------------------------------------------------------
     def tick(self):
         """Call every frame; writes a snapshot once enough game time has passed."""
         if self._file and self.game.play_time - self._last_play >= SNAPSHOT_INTERVAL:

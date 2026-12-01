@@ -19,7 +19,6 @@ MONEY_MILESTONES = [x * 10 ** e for e in range(3, 9) for x in (1, 5)]
 INCOME_MILESTONES = [1, 5, 10, 25, 50, 100, 250, 500, 1000]
 
 
-# --- helpers ---------------------------------------------------------------------------
 def sig(x, digits=6):
     """Round to significant digits (keeps files small and diffs readable)."""
     if isinstance(x, float):
@@ -95,7 +94,6 @@ def fmt_time(s):
     return f"{s:.0f}s"
 
 
-# --- config-derived game formulas ------------------------------------------------------
 class Formulas:
     """Re-implements the stat formulas from console_roomba/game.py using the logged config."""
 
@@ -140,7 +138,6 @@ class Formulas:
         return self.touch_rate(roombas, speed_level) * self.stat("power", power_level)
 
 
-# --- timeseries ------------------------------------------------------------------------
 def build_timeseries(log, fm):
     rows = []
     for s in log.snapshots:
@@ -172,7 +169,6 @@ def build_timeseries(log, fm):
             "touches_per_s": iv.get("touches_per_s"),
             "dirty_touch_ratio": iv.get("dirty_touch_ratio"),
             "grime_per_dirty_touch": iv.get("grime_per_dirty_touch"),
-            # derived
             "capacity_grime_per_s": capacity,
             "capacity_to_regrowth": div(capacity, s.get("regrowth_per_sec_total")),
             "cleaning_efficiency": div(iv.get("cleaned_per_s"), capacity),
@@ -188,7 +184,6 @@ def build_timeseries(log, fm):
     return rows
 
 
-# --- stints (rooms) --------------------------------------------------------------------
 def _equip(snapshot):
     return {"roomba": snapshot.get("roombas", 1), "speed": snapshot.get("speed_level", 0),
             "power": snapshot.get("power_level", 0)}
@@ -331,7 +326,6 @@ def public_stints(stints):
     return [{k: v for k, v in s.items() if not k.startswith("_")} for s in stints]
 
 
-# --- upgrades --------------------------------------------------------------------------
 def build_upgrades(log, fm, stints, rows):
     snaps = log.snapshots
     lifetime_curve = [(r["play_time"], r["lifetime_earned"]) for r in rows
@@ -358,7 +352,7 @@ def build_upgrades(log, fm, stints, rows):
             cum[item] = lvl
             cap_after = cap_now()
             money_before = p["money"] + cost
-            # rate over the last curve segment ending at/before the purchase, and first starting at/after
+            # income just before vs just after the purchase
             base = after_rate = None
             for (t0, e0), (t1, e1) in zip(curve, curve[1:]):
                 if t1 <= t + 1e-6 and t1 > t0:
@@ -369,7 +363,7 @@ def build_upgrades(log, fm, stints, rows):
                     after_rate = (e1 - e0) / (t1 - t0) if clean_span else None
                     break
             predicted_gain = base * (mult - 1) if base is not None and mult else None
-            # snapshots from when this item was last at lvl-1 and the money covered the price
+            # how long the item was affordable before it was bought
             aff_t = aff_real = None
             for s in snaps:
                 if s["play_time"] > p["play_time"]:
@@ -421,7 +415,6 @@ def upgrade_summary(upgrades, fm):
     return summary
 
 
-# --- milestones ------------------------------------------------------------------------
 def build_milestones(log, fm, rows, stints, upgrades):
     ms = []
 
@@ -483,7 +476,6 @@ def _room_at(rows, t):
     return room
 
 
-# --- economy ---------------------------------------------------------------------------
 def build_economy(log, fm, rows, stints, upgrades):
     start_snap = log.start.get("snapshot") or {}
     final = (log.end or {}).get("snapshot") or (log.snapshots[-1] if log.snapshots else {})
@@ -512,7 +504,7 @@ def build_economy(log, fm, rows, stints, upgrades):
     }
 
 
-# --- projection (static; from config) --------------------------------------------------
+# Static projection computed from the game config, not from a log.
 def build_projection(log, fm, rows, stints):
     cfg = log.config
     if not cfg or not fm.max_room:
@@ -553,7 +545,6 @@ def build_projection(log, fm, rows, stints):
     }
 
 
-# --- observations ----------------------------------------------------------------------
 def build_observations(log, fm, rows, stints, upgrades, economy, projection, run):
     obs = []
 
@@ -643,7 +634,6 @@ def build_observations(log, fm, rows, stints, upgrades, economy, projection, run
     return obs
 
 
-# --- top level -------------------------------------------------------------------------
 def build_run(log, rows, stints):
     final = (log.end or {}).get("snapshot") or (log.snapshots[-1] if log.snapshots else {})
     start_snap = log.start.get("snapshot") or {}

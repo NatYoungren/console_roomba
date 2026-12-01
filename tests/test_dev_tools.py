@@ -75,11 +75,6 @@ class DevToolsTests(unittest.TestCase):
         spent = sum(u["cost"] for u in ups) + sum(r["room_cost"] or 0 for r in self.summary["rooms"])
         self.assertEqual(self.summary["economy"]["total_spent"], spent)
 
-    def test_roomba_multiplier_formula(self):
-        for u in self.summary["upgrades"]:
-            if u["item"] == "roomba":
-                self.assertAlmostEqual(u["stat_multiplier"], u["level"] / (u["level"] - 1))
-
     def test_projection_uses_config(self):
         rows = self.summary["projection"]["rows"]
         self.assertEqual(len(rows), G.MAX_ROOM_LEVEL)

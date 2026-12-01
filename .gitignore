@@ -22,3 +22,6 @@ debug/
 .DS_Store
 .idea/
 .vscode/
+
+# Misc
+notes.txt

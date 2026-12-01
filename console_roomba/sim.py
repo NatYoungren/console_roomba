@@ -1,15 +1,13 @@
 """Scripted, headless simulations used as repeatable balance baselines.
 
-Both sims have no UI and no real-time pacing; the game advances in fixed steps and stops after
-one simulated hour. The game RNG is the only source of randomness, so the same seed, room size
-and constants reproduce the same run exactly.
+Both sims run without UI or real-time pacing and are fully determined by seed, room size and
+constants.
 
-Sim 1 ("naive"): every tick the bot buys whatever it can afford, choosing in a fixed priority
-order (new room > new roomba > speed > power).
+Sim 1 ("naive"): buys whatever it can afford, in a fixed priority order
+(new room > new roomba > speed > power).
 
-Sim 2 ("ordered"): rooms are bought the moment they are clearable and affordable; everything else
-is bought strictly in the hardcoded SIM2_ORDER (waiting for money rather than skipping ahead).
-The order was planned with dev_tools/sim2_model.py and checked against the real engine.
+Sim 2 ("ordered"): buys rooms as soon as they are clearable and affordable; everything else
+strictly in SIM2_ORDER (waiting for money rather than skipping ahead).
 """
 
 import sys
@@ -19,7 +17,7 @@ from .gamelog import GameLogger
 
 SIM_DT = 0.05                       # game seconds per tick (also the physics step)
 SIM_DURATION = 3600.0               # one simulated hour
-WATCH_EVERY = 10                    # ticks between watch() calls (0.5 game seconds)
+WATCH_EVERY = 10                    # ticks between watch() calls
 DEFAULT_SEED = 1
 DEFAULT_SIZE = (131, 50)            # matches a full-screen terminal; fixed so runs are comparable
 # Tie-breaker when several purchases are affordable: first match wins, then re-evaluate.
@@ -27,11 +25,9 @@ BUY_PRIORITY = (G.ROOM, G.ROOMBA, G.SPEED, G.POWER)
 
 # Sim 2 purchase order, one letter per purchase: R = next roomba, S = next speed level,
 # P = next power level (levels within an item are always bought in ascending order).
-# Rule behind it: always buy the item with the lowest price per % of cleaning capacity gained
-# (capacity = roombas * speed * power). On the real engine this beat sim 1 by ~5% in time-averaged
-# room progress (131x50; 3-6% at 80x30 and 40x16) and was indistinguishable from the best of
-# 34 weighted variants, while orders tuned on the mean-field model scored worse than naive.
-# Re-plan with dev_tools/sim2_model.py and dev_tools/sim2_eval.py after balance changes.
+# Planned by always buying the item with the lowest price per % of cleaning capacity gained
+# (capacity = roombas * speed * power). Re-plan with dev_tools/sim2_model.py and
+# dev_tools/sim2_eval.py after balance changes.
 SIM2_ORDER_CODE = "PRSPSRSPSSRPSSRPSSRPSSRSSRSS"
 LETTER_ITEM = {"R": G.ROOMBA, "S": G.SPEED, "P": G.POWER}
 

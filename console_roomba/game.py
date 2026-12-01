@@ -7,12 +7,11 @@ import math
 import random
 from dataclasses import dataclass
 
-# --- Roomba footprint (cells). Change freely, e.g. 1x1 to revert. -------------
 # Terminal cells are ~2x taller than wide, so 4x2 looks square on screen.
 ROOMBA_W = 2
 ROOMBA_H = 2
 
-# --- Room layout (grid includes the surrounding wall ring) -------------------
+# Room grid dimensions include the surrounding wall ring.
 ROOM_W = 62
 ROOM_H = 20
 MIN_ROOM_W, MAX_ROOM_W = 16, 160
@@ -32,14 +31,12 @@ OBSTACLES = [
     (4, 11, 2, 5),    # tv stand
 ]
 
-# --- Grime ---------------------------------------------------------------------
 MAX_GRIME = 4.0
 BASE_GRIME_RATE = 0.003     # room 1 regrowth, grime units per tile per second
 RATE_GROWTH = 1.20          # regrowth multiplier for each further room
 VALUE_PER_GRIME = 0.25      # money earned per unit of grime cleaned
 START_GRIME = (3.6, 4.0)    # every room starts at/near max grime
 
-# --- Room progression ------------------------------------------------------------
 # The next room unlocks once the current room's grime is below a threshold (a fraction of
 # the grime bar). It starts at THRESHOLD_START and rises by THRESHOLD_PER_MINUTE for every
 # minute spent in the room, up to THRESHOLD_MAX, so a room can always be finished eventually.
@@ -56,13 +53,11 @@ ROOM_COST_GROWTH = 1.2
 GRIME_LEVEL_THRESHOLDS = (0.2, 1.2, 2.2, 3.2)
 MIN_CLEAN_PER_TOUCH = 1.0
 
-# --- Movement ------------------------------------------------------------------
 SIM_STEP = 0.05             # fixed physics step (seconds)
 ASPECT = 0.5                # terminal cells are ~2x taller than wide
 MIN_WALL_ANGLE = 0.3        # min sin(angle) between new heading and wall plane
 REVERSAL_DOT = -0.95        # reject headings this close to straight back
 
-# --- Upgrades / economy ----------------------------------------------------------
 BASE_SPEED = 3.0            # cells per second (horizontal)
 SPEED_STEP = 0.5
 SPEED_MAX_LEVEL = 15
@@ -77,7 +72,6 @@ MAX_ROOMBAS = 8
 
 ROOMBA, SPEED, POWER, ROOM = "roomba", "speed", "power", "room"
 
-# --- Offline progress ------------------------------------------------------------
 OFFLINE_CAP_SECONDS = 8 * 3600
 OFFLINE_STEP = 30.0
 
@@ -154,8 +148,7 @@ class Room:
                 for x in range(ox, ox + ow):
                     self.kind[y][x] = OBSTACLE
         self.grime = [[0.0] * width for _ in range(height)]
-        # Per-tile accumulation modifier; 1.0 everywhere for now so obstacle-localized
-        # grime can be layered in later without touching the grime model.
+        # Per-tile regrowth multiplier, so localized grime can be added later (see GAME_DESIGN.md).
         self.modifier = [[1.0] * width for _ in range(height)]
         self.open_cells = [(x, y) for y in range(height) for x in range(width)
                            if self.kind[y][x] == FLOOR]
@@ -427,7 +420,6 @@ class Game:
                    open_tiles=len(self.room.open_cells), obstacles=len(self.room.obstacles),
                    regrowth_rate=self.room.grime_rate, grime_fraction=self.grime_fraction())
 
-    # --- stats & shop -------------------------------------------------------------
     @property
     def speed(self):
         return BASE_SPEED + SPEED_STEP * self.levels[SPEED]
@@ -488,7 +480,6 @@ class Game:
         self._emit("purchase", item=key, level=self.level(key), cost=cost)
         return True, "Purchased!"
 
-    # --- roombas ---------------------------------------------------------------------
     def footprint(self, r):
         """Grid cells covered by roomba `r` (its x/y is the footprint's top-left corner)."""
         ax, ay = cell_of(r.x, r.y)
@@ -597,7 +588,6 @@ class Game:
         """Average tiles newly touched per second by one roomba, over random headings."""
         return self.speed * (2 / math.pi) * (self.roomba_h + ASPECT * self.roomba_w)
 
-    # --- simulation --------------------------------------------------------------------
     def update(self, dt):
         if dt <= 0:
             return
@@ -633,9 +623,7 @@ class Game:
             total = room.total_grime()
             if total <= 0:
                 continue
-            # Mean-field version of live play: roombas touch random tiles, each touch
-            # removes up to `power`; touching a tile at most clears it, so the room's
-            # grime can't fall faster than random touching clears tiles.
+            # Statistical stand-in for live play: never clears faster than random touching could.
             touches = self.touch_rate() * len(self.roombas) * step
             mean = total / len(cells)
             removed = min(touches * min(self.power, mean),
@@ -651,7 +639,6 @@ class Game:
         self.lifetime_earned += total_earned
         return total_earned, effective
 
-    # --- serialization -------------------------------------------------------------------
     def to_dict(self):
         return {
             "money": self.money,
