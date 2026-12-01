@@ -98,6 +98,106 @@ class SimTests(unittest.TestCase):
             sim.run_sim1(size=(5, 5), log_dir=None)
 
 
+class Sim2Tests(unittest.TestCase):
+    def clearable_game(self):
+        g = G.Game(seed=1, width=40, height=16)
+        g.level_time = 1e6                          # threshold at its maximum
+        g.room.grime = [[0.0] * g.room.width for _ in range(g.room.height)]
+        return g
+
+    def test_default_order_buys_every_upgrade_once(self):
+        self.assertEqual(len(sim.SIM2_ORDER), G.MAX_ROOMBAS - 1 + G.SPEED_MAX_LEVEL + G.POWER_MAX_LEVEL)
+        self.assertEqual(sim.parse_order(sim.SIM2_ORDER_CODE), sim.SIM2_ORDER)
+
+    def test_parse_order_rejects_bad_codes(self):
+        for code in ("", "RSPX", "R" * 7 + "S" * 15 + "P" * 5, "R" * 8 + "S" * 15 + "P" * 6):
+            with self.assertRaises(ValueError):
+                sim.parse_order(code)
+
+    def test_never_skips_ahead_in_the_order(self):
+        g = G.Game(seed=1, width=40, height=16)
+        g.money = 90                                # speed (25) and power (30) affordable, roomba (100) not
+        buyer = sim.OrderedBuyer((G.ROOMBA, G.SPEED, G.POWER))
+        self.assertEqual(buyer(g), 0)
+        self.assertEqual((len(g.roombas), g.levels[G.SPEED], g.levels[G.POWER]), (1, 0, 0))
+        g.money = 100 + 25 + 30
+        self.assertEqual(buyer(g), 3)
+        self.assertEqual((len(g.roombas), g.levels[G.SPEED], g.levels[G.POWER]), (2, 1, 1))
+
+    def test_room_is_bought_immediately_and_first(self):
+        g = self.clearable_game()
+        g.money = 40                                # exactly the room price; roomba (100) unaffordable
+        events = []
+        g.on_event = lambda name, data: events.append(name)
+        buyer = sim.OrderedBuyer((G.ROOMBA,))
+        self.assertEqual(buyer(g), 1)
+        self.assertEqual(g.room_level, 2)
+        self.assertEqual(events[0], "room_advance")
+        g = self.clearable_game()
+        g.money = 1e9
+        order = []
+        g.on_event = lambda name, data: order.append(data.get("item", name)) \
+            if name in ("room_advance", "purchase") else None
+        sim.OrderedBuyer((G.POWER, G.SPEED))(g)
+        self.assertEqual(order, ["room_advance", "power", "speed"])
+
+    def test_room_not_bought_when_unclearable_or_unaffordable(self):
+        g = G.Game(seed=1, width=40, height=16)     # fresh room is full of grime
+        g.money = 1e9
+        sim.OrderedBuyer(())(g)
+        self.assertEqual(g.room_level, 1)
+        g = self.clearable_game()
+        g.money = 39
+        sim.OrderedBuyer(())(g)
+        self.assertEqual(g.room_level, 1)
+
+    def test_unbuyable_item_is_skipped_not_stalled(self):
+        class Stub:
+            money = 1e9
+
+            def __init__(self):
+                self.bought = []
+
+            def can_advance(self):
+                return False
+
+            def is_maxed(self, key):
+                return False
+
+            def cost(self, key):
+                return 1
+
+            def buy(self, key):
+                self.bought.append(key)
+                return (key != G.ROOMBA, "")
+        g = Stub()
+        buyer = sim.OrderedBuyer((G.ROOMBA, G.SPEED))
+        self.assertEqual(buyer(g), 1)
+        self.assertEqual(g.bought, [G.ROOMBA, G.SPEED])
+
+    def test_run_follows_order_is_deterministic_and_named(self):
+        order = sim.SIM2_ORDER
+        with tempfile.TemporaryDirectory() as d:
+            a = sim.run_sim2(seed=3, size=(40, 16), log_dir=d, duration=400.0)
+            b = sim.run_sim2(seed=3, size=(40, 16), log_dir=d, duration=400.0)
+            self.assertRegex(os.path.basename(a["log_path"]), r"^sim2_seed3_wh40-16_session_")
+            self.assertEqual(records(a["log_path"]), records(b["log_path"]))
+            recs = records(a["log_path"])
+            self.assertEqual(recs[0]["sim"]["name"], "ordered")
+            self.assertEqual(recs[0]["sim"]["order"], sim.SIM2_ORDER_CODE)
+            bought = [r["item"] for r in recs if r["event"] == "purchase"]
+            self.assertGreater(len(bought), 3)
+            self.assertEqual(bought, list(order[:len(bought)]))
+            self.assertFalse(a["game"].debug_used)
+
+    def test_custom_order_is_used(self):
+        with tempfile.TemporaryDirectory() as d:
+            code = "S" * 15 + "R" * 7 + "P" * 6
+            result = sim.run_sim2(order=sim.parse_order(code), seed=1, size=(40, 16), log_dir=d,
+                                  duration=60.0)
+            self.assertEqual(records(result["log_path"])[0]["sim"]["order"], code)
+
+
 class FakeScreen:
     """Just enough of a curses window for SimView/SimApp."""
 

@@ -51,7 +51,7 @@ def run_simulation(args, parser):
     if args.vis and not (sys.stdin.isatty() and sys.stdout.isatty()):
         parser.error("--vis needs an interactive terminal")
     print(f"sim {args.sim}: seed {seed}, room {size[0]}x{size[1]}, "
-          f"{format_duration(sim.SIM1_DURATION)} of game time")
+          f"{format_duration(sim.SIM_DURATION)} of game time")
     log_dir = None if args.no_log else args.log_dir
     run = sim.SIMS[args.sim]
     bar = sim.ProgressBar()
@@ -63,7 +63,7 @@ def run_simulation(args, parser):
 
             def watched(scr):
                 label = f"SIM {args.sim} seed {seed}"
-                view = SimView(scr, label, sim.SIM1_DURATION)
+                view = SimView(scr, label, sim.SIM_DURATION)
                 return run(seed=seed, size=size, log_dir=log_dir, watch=view)
 
             result = curses.wrapper(watched)
@@ -100,8 +100,9 @@ def main(argv=None):
                         help="directory for balancing/analysis game logs (default: ./debug in the project)")
     parser.add_argument("--no-log", action="store_true", help="don't write a game log")
     parser.add_argument("--sim", type=int, choices=sorted(sim.SIMS), metavar="N",
-                        help="run headless simulation N instead of the game (1 = naive baseline: "
-                             "buy everything affordable, 1 game-hour)")
+                        help="run headless simulation N instead of the game (1 = naive baseline: buy "
+                             "everything affordable; 2 = rooms at once, upgrades in a fixed order; "
+                             "both run 1 game-hour)")
     parser.add_argument("--seed", type=int, help="RNG seed for --sim (default: %d)" % sim.DEFAULT_SEED)
     parser.add_argument("--size", type=int, nargs=2, metavar=("W", "H"),
                         help="room size for --sim (default: %dx%d)" % sim.DEFAULT_SIZE)

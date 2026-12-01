@@ -41,7 +41,7 @@ class SimApp(App):
         self.put(y, len(text), "[" + "#" * filled + "-" * (bar_w - filled) + "]")
 
     def hint_bar(self, text):
-        super().hint_bar("Naive sim in progress   [Q] Abort")
+        super().hint_bar("Sim in progress   [Q] Abort")
 
 
 class SimView:

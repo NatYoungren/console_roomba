@@ -123,9 +123,10 @@ def render_report(s):
                f"earned); unspent share of earnings, median {_pct(eco['median_money_hoard_ratio'])}")
     if run.get("sim"):
         sim = run["sim"]
+        policy = (f"buy priority {' > '.join(sim['buy_priority'])}" if sim.get("buy_priority")
+                  else f"rooms {sim.get('room_policy', '?')}, upgrade order {sim.get('order', '?')}")
         out.append(f"- scripted sim {sim['id']} ({sim['name']}): seed {sim['seed']}, "
-                   f"room {sim['width']}x{sim['height']}, dt {sim['dt']}, "
-                   f"buy priority {' > '.join(sim['buy_priority'])}")
+                   f"room {sim['width']}x{sim['height']}, dt {sim['dt']}, {policy}")
     if run["warnings"]:
         out += ["", "## Warnings"] + [f"- {w}" for w in run["warnings"]]
     out += ["", "## Observations"] + [f"- [{o['severity']}] {o['message']}"
