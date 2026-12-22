@@ -53,13 +53,13 @@ low CPU/memory footprint, satisfying motion, minimal required input.
 2. The roomba(s) move around the room automatically (no direct player control of movement).
 3. When a roomba occupies/passes a dirty tile, it cleans some grime from that tile and the
    player earns money proportional to grime cleaned.
-4. The player spends money (via the Shop screen) on:
+4. The player spends money (via the shop menus on the Room screen) on:
    - More roombas
    - Roomba upgrades (speed, cleaning power, pathing behavior)
-   - Unlocking additional rooms
-5. Progress continues passively; closing the app doesn't stop the clock (see
+5. Rooms advance automatically once the room is clean enough (see [§6a](#6a-rooms)).
+6. Progress continues passively; closing the app doesn't stop the clock (see
    [§7 Idle & Offline Progress](#7-idle--offline-progress)).
-6. Long-term, the player works toward **prestiging** for permanent meta-bonuses (see
+7. Long-term, the player works toward **prestiging** for permanent meta-bonuses (see
    [§9 Progression & Prestige](#9-progression--prestige)).
 
 ---
@@ -136,7 +136,9 @@ low CPU/memory footprint, satisfying motion, minimal required input.
 
 ## 6. Roombas
 
-### 6.1 Roomba Stats (upgradeable)
+### 6.1 Roomba Stats (upgradeable, per roomba)
+- Every roomba has its own speed and power levels, bought in the Upgrade menu; selling a roomba
+  refunds half of its price plus upgrade spend.
 - **Speed** — magnitude of the velocity vector; higher speed covers more tiles per tick.
 - **Cleaning power** — how much grime is removed from a tile each time the roomba newly
   touches it (a tile entering its footprint), and correspondingly the money earned. The base
@@ -144,14 +146,28 @@ low CPU/memory footprint, satisfying motion, minimal required input.
   roomba touches is cleaned by at least one visual level**, leaving a visible "snail trail".
   Upgrades raise it until a single touch clears even max grime (6 levels). Roomba size changes
   how many tiles are touched per move, not how much each touch cleans.
-- **Pathing behavior** — unlockable upgrade from pure-random to dirt-biased movement (§4.3).
+- **Pathing behavior** — dirt-biased movement (§4.3), currently the Juumba's Redirect upgrade (§6.2).
 
-### 6.2 Roomba Types (post-MVP)
-- MVP ships with a single roomba type with upgradeable stats.
-- Later: multiple distinct roomba *types* (e.g., faster-but-weaker-suction vs. slow-but-thorough)
-  are a Next Step, explicitly flagged as a [Pivot Point](#13-pivot-points) — if they add more
-  complexity/decision-fatigue than they're worth relative to the "ambient, simple" pillar, they
-  get cut in favor of more room upgrades/cosmetics instead.
+### 6.2 Roomba Types
+- Types live in a registry (`ROOMBA_TYPES` in `game.py`): price, speed and power multipliers, and
+  the highest room level that unlocks them. Buying a roomba means picking a type in the Buy menu.
+- Each type also sets its footprint size and which upgrades it can buy (`RoombaType.upgrades`); the
+  Upgrade menu only lists those, and a type that can't buy an upgrade counts as "maxed" for it.
+- `standard` (2x2, always available): Speed and Power upgrades.
+- **Boomba** (1x1, unlocks at room 5): bursts on a timer (every 8s), cleaning an AoE around it, on top
+  of its normal per-touch cleaning. Its base cleaning power can't be upgraded. Upgrades: Speed,
+  **Pulse Rate** (shorter burst interval), **AoE Size** (burst radius, measured as an on-screen circle
+  so it is wider than tall in cells), **AoE Strength** (grime removed per burst tile), **Collide Burst**
+  (also bursts on every bounce off a wall, furniture or roomba, restarting the timer), and **Bump AoE** (needs Collide
+  Burst; scales the radius of bounces off other roombas, x1.5 -> x2.0 over 3 levels).
+- **Juumba** (3x3, unlocks at room 10): new headings are snapped to one of the 8 compass directions
+  most of the time (`octant_bias`). Upgrades: Speed, Power, and **Redirect**, which every few seconds
+  turns it towards the 8-way line of sight (stopped by walls/furniture) holding the most grime;
+  further levels shorten the interval. Rooms generated once a type is unlocked keep every gap wide
+  enough for the biggest unlocked type (`Game._generate_room`), so a Juumba can reach every tile.
+- Types remain a [Pivot Point](#13-pivot-points) — if they add more complexity/decision-fatigue
+  than they're worth relative to the "ambient, simple" pillar, they get cut in favor of more room
+  upgrades/cosmetics instead.
 
 ### 6.3 Multiple Roombas in One Room
 - More than one roomba **can** be active in the same room simultaneously.
@@ -167,10 +183,12 @@ low CPU/memory footprint, satisfying motion, minimal required input.
 - **Progression:** rooms are sequential levels. Every room starts at/near max grime. A **grime
   bar** at the bottom of the Room screen shows total grime (0 to every tile at max) with a
   marker at the room's **progression threshold**. The threshold starts at 15% and rises 1% per
-  minute spent in the room, up to 25% (same for every room for now). The next room can be bought
-  from the Shop only while the current room is under it. The Shop shows no numbers for this.
+  minute spent in the room, up to 25% (same for every room for now). When grime has stayed
+  under it for 3 seconds, the next room starts automatically (rooms cost nothing). The grime
+  bar shows this timer as a left-to-right color shift over the bar (glyphs unchanged, so the
+  grime level and marker stay visible); it fills while under the marker and drains at 1/4 of
+  the fill speed while above it, without resetting.
 - **Game log:** each run writes a JSONL log to `debug/` for balancing (see README).
-- **Cost:** deliberately low and slow-growing; the grime threshold, not money, is the real gate.
 - **Difficulty/income:** grime regrowth starts very low and multiplies per room
   (`BASE_GRIME_RATE * RATE_GROWTH ** (room - 1)`), so each room pays more but needs more upgrades.
 - The current room level persists between sessions.
@@ -253,7 +271,7 @@ MVP Settings screen includes:
 - **Walls/obstacles:** distinct glyphs (e.g. `#` for walls — note: avoid reusing the same glyph
   as max-grime to prevent ambiguity; pick a different character or rely on color to disambiguate).
 - **Control hint bar:** persistent single line at the bottom of the screen showing active keys
-  for the current context, e.g. `[R] Room  [S] Shop  [O] Options  [?] Help  [Q] Quit`.
+  for the current context, e.g. `[1] Buy  [2] Upgrade  [3] Manage  [O] Options  [?] Help  [Q] Quit`.
 
 ---
 
@@ -265,14 +283,21 @@ for the current screen context.
 ### 11.1 Room (default/main view)
 - Shows the active room, roomba(s), grime, obstacles, and an at-a-glance money/income readout.
 - Purely observational — no direct control over roomba movement.
-- Keys: `[S]` Shop, `[O]` Options/Settings, `[?]` Help, `[Q]` Quit.
+- Keys: `[1]` Buy, `[2]` Upgrade, `[3]` Manage (shop menus, §11.2), `[O]` Options/Settings, `[?]` Help, `[Q]` Quit.
 
-### 11.2 Shop
-- Keyboard-navigable list/menu (arrow keys or `W/S` to move selection, `Enter` to
-  purchase/confirm, `Esc`/`Backspace` to return to Room).
-- Likely organized into categories (Roombas, Upgrades, Rooms) — navigable via tabs
-  (`Tab`/`[`/`]` or number keys), to be refined during implementation.
-- Shows cost, current owned/level, and effect of each purchase.
+### 11.2 Shop (overlay on the Room screen)
+- Not a separate screen: the bottom bar always shows ` [1] Buy  [2] Upgrade  [3] Manage `.
+  A label turns green while something in that menu is affordable (Buy / Upgrade), with a short
+  gold flicker the moment it becomes affordable.
+- `1` / `2` / `3` open a menu (the same number closes it, another number switches; `Esc` also
+  closes). It is a short vertical list above the grime bar: the hovered row is always in the
+  center, rows scroll in from the top/bottom, affordable rows are green, and a one-line
+  description sits under the hovered row. `Up/Down` (or `W/S`) move, `Enter` confirms.
+- **Buy:** pick a roomba type; locked types show the room that unlocks them.
+- **Upgrade:** `Left/Right` (or `A/D`) pick an owned roomba (highlighted on the map), `Up/Down`
+  pick one of its upgrades.
+- **Manage:** `Left/Right` pick an owned roomba, `Up/Down` pick an action. Currently only Sell
+  (refunds half of everything spent on that roomba; the last roomba can't be sold).
 
 ### 11.3 Settings
 - Keyboard-navigable list of toggles/values (see §8).
@@ -307,13 +332,12 @@ The MVP is deliberately narrow:
 ## 12a. Next Steps (Post-MVP)
 - Alternate/randomized room layouts.
 - Multiple roomba types (distinct stat profiles), in addition to per-roomba upgrades.
-- Multiple rooms, unlocked via money, with increasing size/obstacle density/grime-generation
+- Multiple rooms, advancing automatically, with increasing size/obstacle density/grime-generation
   rate.
 - Dirt-seeking pathing upgrade (§4.3).
 - Obstacle-localized grime accumulation (§5).
 - Nailing down the full progression curve: what paces the player from "first room" through
-  "multiple rooms + prestige," including number-balance for roomba costs, upgrade costs, and
-  room costs.
+  "multiple rooms + prestige," including number-balance for roomba costs and upgrade costs.
 - Revisit offline-rate balance (§7) and prestige reset scope (§9) once there's real data.
 
 ---
