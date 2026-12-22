@@ -51,31 +51,28 @@ class SimTests(unittest.TestCase):
             self.assertFalse(start["debug_flag"])
             self.assertEqual((start["room"]["width"], start["room"]["height"]), (48, 20))
 
-    def test_buy_priority_room_then_roomba_then_upgrades(self):
+    def test_buy_priority_roomba_then_upgrades(self):
         g = G.Game(seed=1, width=40, height=16)
         g.money = 1e12
-        g.level_time = 1e6          # room clearable
-        g.room.grime = [[0.0] * g.room.width for _ in range(g.room.height)]
         order = []
-        g.on_event = lambda name, data: order.append(
-            "room" if name == "room_advance" else data.get("item") if name == "purchase" else None)
+        g.on_event = lambda name, data: order.append(data["item"]) if name == "purchase" else None
         sim.buy_everything(g)
-        order = [o for o in order if o]
         self.assertEqual([o for i, o in enumerate(order) if i == 0 or o != order[i - 1]],
-                         ["room", "roomba", "speed", "power"])
-        # the fresh room is too grimy to leave, so nothing is left to buy
-        self.assertEqual(g.room_level, 2)
-        self.assertTrue(all(g.is_maxed(k) for k in (G.ROOMBA, G.SPEED, G.POWER)))
+                         ["roomba", "speed", "power"])
+        self.assertTrue(g.roombas_full())
+        self.assertTrue(all(g.upgrade_maxed(r, k) for r in g.roombas for k in G.UPGRADES))
         self.assertEqual(sim.buy_everything(g), 0)
+
+    def test_naive_upgrades_the_lowest_level_roomba_first(self):
+        g = G.Game(seed=1, width=40, height=16)
+        g.money = 1e9
+        g.buy_roomba()
+        g.roombas[0].speed_level = 3
+        self.assertIs(sim.next_upgrade_target(g, G.SPEED), g.roombas[1])
+        self.assertIs(sim.next_upgrade_target(g, G.POWER), g.roombas[0])
 
 
 class Sim2Tests(unittest.TestCase):
-    def clearable_game(self):
-        g = G.Game(seed=1, width=40, height=16)
-        g.level_time = 1e6                          # threshold at its maximum
-        g.room.grime = [[0.0] * g.room.width for _ in range(g.room.height)]
-        return g
-
     def test_default_order_buys_every_upgrade_once(self):
         self.assertEqual(len(sim.SIM2_ORDER), G.MAX_ROOMBAS - 1 + G.SPEED_MAX_LEVEL + G.POWER_MAX_LEVEL)
         self.assertEqual(sim.parse_order(sim.SIM2_ORDER_CODE), sim.SIM2_ORDER)
@@ -90,49 +87,26 @@ class Sim2Tests(unittest.TestCase):
         g.money = 90                                # speed (25) and power (30) affordable, roomba (100) not
         buyer = sim.OrderedBuyer((G.ROOMBA, G.SPEED, G.POWER))
         self.assertEqual(buyer(g), 0)
-        self.assertEqual((len(g.roombas), g.levels[G.SPEED], g.levels[G.POWER]), (1, 0, 0))
-        g.money = 100 + 25 + 30
-        self.assertEqual(buyer(g), 3)
-        self.assertEqual((len(g.roombas), g.levels[G.SPEED], g.levels[G.POWER]), (2, 1, 1))
+        self.assertEqual((len(g.roombas), g.roombas[0].speed_level, g.roombas[0].power_level), (1, 0, 0))
+        g.money = 100 + 2 * 25 + 2 * 30
+        self.assertEqual(buyer(g), 5)
+        self.assertEqual([(r.speed_level, r.power_level) for r in g.roombas], [(1, 1), (1, 1)])
 
-    def test_room_is_bought_immediately_and_first(self):
-        g = self.clearable_game()
-        g.money = 40                                # exactly the room price; roomba (100) unaffordable
-        events = []
-        g.on_event = lambda name, data: events.append(name)
-        buyer = sim.OrderedBuyer((G.ROOMBA,))
-        self.assertEqual(buyer(g), 1)
-        self.assertEqual(g.room_level, 2)
-        self.assertEqual(events[0], "room_advance")
-        g = self.clearable_game()
+    def test_upgrade_letter_is_one_purchase_per_roomba_owned(self):
+        g = G.Game(seed=1, width=40, height=16)
         g.money = 1e9
-        order = []
-        g.on_event = lambda name, data: order.append(data.get("item", name)) \
-            if name in ("room_advance", "purchase") else None
-        sim.OrderedBuyer((G.POWER, G.SPEED))(g)
-        self.assertEqual(order, ["room_advance", "power", "speed"])
-
-    def test_room_not_bought_when_unclearable_or_unaffordable(self):
-        g = G.Game(seed=1, width=40, height=16)     # fresh room is full of grime
-        g.money = 1e9
-        sim.OrderedBuyer(())(g)
-        self.assertEqual(g.room_level, 1)
-        g = self.clearable_game()
-        g.money = 39
-        sim.OrderedBuyer(())(g)
-        self.assertEqual(g.room_level, 1)
+        sim.OrderedBuyer((G.ROOMBA, G.ROOMBA, G.SPEED))(g)
+        self.assertEqual([r.speed_level for r in g.roombas], [1, 1, 1])
 
     def test_unbuyable_item_is_skipped_not_stalled(self):
         g = G.Game(seed=1, width=40, height=16)
         g.money = 1e9
-        real_buy = g.buy
-        g.buy = lambda key, *a: (False, "") if key == G.ROOMBA else real_buy(key, *a)
+        g.buy_roomba = lambda *a: (False, "")
         buyer = sim.OrderedBuyer((G.ROOMBA, G.SPEED))
         self.assertEqual(buyer(g), 1)
-        self.assertEqual((len(g.roombas), g.levels[G.SPEED]), (1, 1))
+        self.assertEqual((len(g.roombas), g.roombas[0].speed_level), (1, 1))
 
     def test_run_follows_the_order(self):
-        order = sim.SIM2_ORDER
         with tempfile.TemporaryDirectory() as d:
             a = sim.run_sim2(seed=3, size=(40, 16), log_dir=d, duration=400.0)
             recs = records(a["log_path"])
@@ -140,8 +114,16 @@ class Sim2Tests(unittest.TestCase):
             self.assertEqual(recs[0]["sim"]["order"], sim.SIM2_ORDER_CODE)
             bought = [r["item"] for r in recs if r["event"] == "purchase"]
             self.assertGreater(len(bought), 3)
-            self.assertEqual(bought, list(order[:len(bought)]))
+            expected, owned = [], 1
+            for item in sim.SIM2_ORDER:
+                if item == G.ROOMBA:
+                    expected.append(item)
+                    owned += 1
+                else:
+                    expected += [item] * owned
+            self.assertEqual(bought, expected[:len(bought)])
             self.assertFalse(a["game"].debug_used)
+
 
 class FakeScreen:
     """Just enough of a curses window for SimView/SimApp."""

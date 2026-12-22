@@ -6,10 +6,12 @@ for offline progress (Game.simulate_offline), so one simulated hour takes a few 
 thousands of candidate purchase orders can be scored.
 
     income  = VALUE_PER_GRIME * removed grime / s
-    removed = min(touches * min(power, mean_grime), grime * (1 - exp(-touches / tiles)))
-    touches = roombas * speed * (2/pi) * (ROOMBA_H + ASPECT * ROOMBA_W)
+    removed = min(sum_i touches_i * min(power_i, mean_grime), grime * (1 - exp(-touches / tiles)))
+    touches_i = speed_i * (2/pi) * (ROOMBA_H + ASPECT * ROOMBA_W)      touches = sum_i touches_i
 
-Everything is read from console_roomba.game constants, so the model follows balance changes.
+Every roomba has its own speed and power level, bought as in sim.OrderedBuyer: R buys a roomba,
+S / P raise that stat one level on every roomba owned at that moment (a tier). Everything is read
+from console_roomba.game constants, so the model follows balance changes (standard roombas only).
 """
 
 import math
@@ -24,18 +26,60 @@ DT = 1.0
 START_MEAN = sum(G.START_GRIME) / 2
 
 
+MAX_LEVEL = G.UPGRADE_MAX_LEVEL
+
+
 def costs():
-    """Price tables per item level, straight from Game.cost's formulas."""
+    """Price tables, mirroring Game.roomba_cost / Game.upgrade_cost: roomba[n-1] buys roomba
+    n+1 when n are owned; speed/power[level] raise one roomba from `level`."""
+    def upgrade(key):
+        base, growth = G.UPGRADE_COST[key]
+        return [round(base * growth ** lvl) for lvl in range(MAX_LEVEL[key])]
     return {
-        G.ROOMBA: [round(100 * 2.4 ** (n - 1)) for n in range(1, G.MAX_ROOMBAS)],      # n -> n+1
-        G.SPEED: [round(25 * 1.6 ** lvl) for lvl in range(G.SPEED_MAX_LEVEL)],
-        G.POWER: [round(30 * 2.4 ** lvl) for lvl in range(G.POWER_MAX_LEVEL)],
+        G.ROOMBA: [round(G.ROOMBA_BASE_COST * G.ROOMBA_COST_GROWTH ** (n - 1))
+                   for n in range(1, G.MAX_ROOMBAS)],
+        G.SPEED: upgrade(G.SPEED), G.POWER: upgrade(G.POWER),
     }
 
 
-def touch_rate(n, speed_level):
+def touch_rate(speed_level):
+    """Tiles newly touched per second by one roomba (Game.touch_rate)."""
     speed = G.BASE_SPEED + G.SPEED_STEP * speed_level
-    return n * speed * (2 / math.pi) * (G.ROOMBA_H + G.ASPECT * G.ROOMBA_W)
+    return speed * (2 / math.pi) * (G.ROOMBA_H + G.ASPECT * G.ROOMBA_W)
+
+
+def clean_power(power_level):
+    return min(G.MAX_GRIME, G.BASE_POWER + G.POWER_STEP * power_level)
+
+
+def capacity(roombas):
+    """Grime/s the roombas could remove: sum of touch rate * power; roombas = [[speed, power]]."""
+    return sum(touch_rate(s) * clean_power(p) for s, p in roombas)
+
+
+_STAT = {G.SPEED: 0, G.POWER: 1}      # index into a roomba's [speed level, power level]
+
+
+def tier(roombas, item):
+    """Indices a letter S / P raises: every roomba not yet maxed in that stat."""
+    k = _STAT[item]
+    return [i for i, r in enumerate(roombas) if r[k] < MAX_LEVEL[item]]
+
+
+def purchase_cost(price, roombas, item, i):
+    if item == G.ROOMBA:
+        return price[G.ROOMBA][len(roombas) - 1]
+    return price[item][roombas[i][_STAT[item]]]
+
+
+def naive_candidates(roombas):
+    """Sim 1's options in priority order; upgrades go to the roomba with the lowest level."""
+    out = [(G.ROOMBA, None)] if len(roombas) < G.MAX_ROOMBAS else []
+    for item in (G.SPEED, G.POWER):
+        open_ = tier(roombas, item)
+        if open_:
+            out.append((item, min(open_, key=lambda j: roombas[j][_STAT[item]])))
+    return out
 
 
 def progress_score(room, mean, level_time):
@@ -49,75 +93,85 @@ def progress_score(room, mean, level_time):
 def simulate(order, tiles, duration=3600.0, dt=DT, trace=None, naive=False, eff=1.0):
     """Play `duration` game seconds. `order` is a list of G.ROOMBA / G.SPEED / G.POWER buys.
 
-    Policy (same as sim 2): buy the room as soon as it is clearable and affordable; buy the next
-    item of `order` as soon as affordable (never skipping ahead). Returns a dict; `score` is the
+    Policy (same as sim 2): the room advances once the mean grime has stayed under the threshold
+    long enough to fill the room timer (as in Game.update); buy the next item of `order` as soon
+    as affordable (never skipping ahead). Returns a dict; `score` is the
     room level reached plus the fractional progress at the end, `avg_score` that score averaged
     over the whole run (rewards reaching rooms early; the objective used for the search).
     `naive=True` ignores `order` and plays sim 1's policy (any affordable item, roomba > speed >
-    power), so the model can be checked against the real naive sim. `eff` scales the touch rate
-    (calibrated against real runs: uneven grime makes real touches less productive).
+    power; upgrades go to the roomba with the lowest level), so the model can be checked against
+    the real naive sim. `eff` scales the touch rate (calibrated against real runs: uneven grime
+    makes real touches less productive).
     """
     price = costs()
-    n, speed_lvl, power_lvl = 1, 0, 0
+    roombas = [[0, 0]]      # [speed level, power level] per roomba
+    queue = []              # pending (item, roomba index) of the current order letter
     nxt = 0
     room, mean, level_time, money, earned = 1, START_MEAN, 0.0, 0.0, 0.0
+    advance = 0.0           # room timer, seconds
     times = []              # (play_time, item) per purchase
     room_times = [0.0]      # entry time of each room
     area = 0.0
     t = 0.0
+    changed = True
     while t < duration - 1e-9:
         step = min(dt, duration - t)
         while True:
-            thr = G.progress_threshold(level_time)
-            if (room < G.MAX_ROOM_LEVEL and mean / G.MAX_GRIME < thr
-                    and money >= round(G.ROOM_COST_BASE * G.ROOM_COST_GROWTH ** (room - 1))):
-                money -= round(G.ROOM_COST_BASE * G.ROOM_COST_GROWTH ** (room - 1))
-                room += 1
-                mean, level_time = START_MEAN, 0.0
-                room_times.append(t)
-                continue
-            levels = {G.ROOMBA: n - 1, G.SPEED: speed_lvl, G.POWER: power_lvl}
             if naive:
-                maxes = {G.ROOMBA: G.MAX_ROOMBAS - 1, G.SPEED: G.SPEED_MAX_LEVEL,
-                         G.POWER: G.POWER_MAX_LEVEL}
-                pick = next((k for k in (G.ROOMBA, G.SPEED, G.POWER)
-                             if levels[k] < maxes[k] and money >= price[k][levels[k]]), None)
+                pick = next((c for c in naive_candidates(roombas)
+                             if money >= purchase_cost(price, roombas, *c)), None)
             else:
-                pick = order[nxt] if nxt < len(order) else None
-            if pick is not None:
-                item = pick
-                lvl = levels[item]
-                cost = price[item][lvl]
-                if money >= cost:
-                    money -= cost
-                    if item == G.ROOMBA:
-                        n += 1
-                    elif item == G.SPEED:
-                        speed_lvl += 1
-                    else:
-                        power_lvl += 1
+                if not queue and nxt < len(order):
+                    item = order[nxt]
                     nxt += 1
-                    times.append((t, item))
+                    queue = [(item, None)] if item == G.ROOMBA else \
+                        [(item, i) for i in tier(roombas, item)]
                     continue
-            break
+                pick = queue[0] if queue else None
+            if pick is None or money < purchase_cost(price, roombas, *pick):
+                break
+            item, i = pick
+            money -= purchase_cost(price, roombas, item, i)
+            if item == G.ROOMBA:
+                roombas.append([0, 0])
+            else:
+                roombas[i][_STAT[item]] += 1
+            if not naive:
+                queue.pop(0)
+            times.append((t, item))
+            changed = True
+        if changed:
+            rates = [(touch_rate(s) * eff, clean_power(p)) for s, p in roombas]
+            rate_sum = sum(r for r, _ in rates)
+            changed = False
         rate = G.grime_rate_for_level(room)
         mean = min(G.MAX_GRIME, mean + rate * step)
-        touches = touch_rate(n, speed_lvl) * step * eff
-        power = G.BASE_POWER + G.POWER_STEP * power_lvl
+        touches = rate_sum * step
         total = mean * tiles
-        removed = min(touches * min(power, mean), total * (1 - math.exp(-touches / tiles)))
+        removed = min(sum(r * step * min(p, mean) for r, p in rates),
+                      total * (1 - math.exp(-touches / tiles)))
         mean -= removed / tiles
         gain = removed * G.VALUE_PER_GRIME
         money += gain
         earned += gain
         level_time += step
         t += step
+        if room < G.MAX_ROOM_LEVEL and mean / G.MAX_GRIME < G.progress_threshold(level_time):
+            advance += step
+        else:
+            advance = max(0.0, advance - step * G.ADVANCE_DRAIN)
+        if advance >= G.ADVANCE_SECONDS:
+            room += 1
+            mean, level_time, advance = START_MEAN, 0.0, 0.0
+            room_times.append(t)
         area += step * progress_score(room, mean, level_time)
         if trace is not None:
-            trace.append((t, room, mean, money, earned, n, speed_lvl, power_lvl))
+            trace.append((t, room, mean, money, earned, len(roombas),
+                          sum(r[0] for r in roombas), sum(r[1] for r in roombas)))
     return {"room": room, "score": progress_score(room, mean, level_time),
             "avg_score": area / duration, "earned": earned, "money": money,
-            "equipment": (n, speed_lvl, power_lvl), "bought": nxt, "total": len(order),
+            "equipment": (len(roombas), sum(r[0] for r in roombas), sum(r[1] for r in roombas)),
+            "bought": len(times), "total": len(order),
             "purchase_times": times, "room_times": room_times}
 
 
@@ -134,29 +188,38 @@ def objective(order, scenarios, eff):
 
 
 def greedy_order(weights=None):
-    """Seed order: repeatedly buy the item with the lowest cost per relative capacity gain.
+    """Seed order: repeatedly buy the letter with the lowest cost per relative capacity gain.
 
+    A letter S / P costs a whole tier (one upgrade on every roomba not yet maxed).
     `weights` (item -> factor, default 1) scales an item's effective cost: <1 buys it earlier.
     """
     w = {G.ROOMBA: 1.0, G.SPEED: 1.0, G.POWER: 1.0}
     w.update(weights or {})
     price = costs()
-    n, s, p = 1, 0, 0
+    roombas = [[0, 0]]
+    left = dict(BASE_COUNTS)
     out = []
-
-    def cap(n, s, p):
-        return touch_rate(n, s) * (G.BASE_POWER + G.POWER_STEP * p)
-    while n < G.MAX_ROOMBAS or s < G.SPEED_MAX_LEVEL or p < G.POWER_MAX_LEVEL:
+    while any(left.values()):
+        cap = capacity(roombas)
         cands = []
-        if n < G.MAX_ROOMBAS:
-            cands.append((w[G.ROOMBA] * price[G.ROOMBA][n - 1] / (cap(n + 1, s, p) / cap(n, s, p) - 1), G.ROOMBA))
-        if s < G.SPEED_MAX_LEVEL:
-            cands.append((w[G.SPEED] * price[G.SPEED][s] / (cap(n, s + 1, p) / cap(n, s, p) - 1), G.SPEED))
-        if p < G.POWER_MAX_LEVEL:
-            cands.append((w[G.POWER] * price[G.POWER][p] / (cap(n, s, p + 1) / cap(n, s, p) - 1), G.POWER))
-        item = min(cands)[1]
+        for item in left:
+            if not left[item]:
+                continue
+            nxt = [list(r) for r in roombas]
+            if item == G.ROOMBA:
+                cost = price[G.ROOMBA][len(roombas) - 1]
+                nxt.append([0, 0])
+            else:
+                idx = tier(roombas, item)
+                cost = sum(price[item][roombas[i][_STAT[item]]] for i in idx)
+                for i in idx:
+                    nxt[i][_STAT[item]] += 1
+            gain = capacity(nxt) / cap - 1
+            if gain > 0:
+                cands.append((w[item] * cost / gain, item, nxt))
+        _, item, roombas = min(cands, key=lambda c: c[:2])
         out.append(item)
-        n, s, p = n + (item == G.ROOMBA), s + (item == G.SPEED), p + (item == G.POWER)
+        left[item] -= 1
     return out
 
 

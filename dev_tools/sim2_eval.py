@@ -53,7 +53,8 @@ def run_one(job):
     return {"code": code, "seed": seed, "size": size, "score": room_score(g),
             "avg_score": tracker.total / max(1, tracker.samples),
             "room": g.room_level, "earned": g.lifetime_earned,
-            "equip": (len(g.roombas), g.levels["speed"], g.levels["power"])}
+            "equip": (len(g.roombas), sum(r.speed_level for r in g.roombas),
+                      sum(r.power_level for r in g.roombas))}
 
 
 def evaluate(codes, seeds, sizes, duration=sim.SIM_DURATION, workers=None):
@@ -71,6 +72,7 @@ def summarize(rows):
     return {"score": sum(r["score"] for r in rows) / n,
             "avg_score": sum(r["avg_score"] for r in rows) / n, "room": sum(r["room"] for r in rows) / n,
             "earned": sum(r["earned"] for r in rows) / n,
+            "equip": tuple(sum(r["equip"][i] for r in rows) / n for i in range(3)),
             "scores": [round(r["avg_score"], 2) for r in rows]}
 
 
@@ -89,12 +91,14 @@ def main(argv=None):
     codes = args.orders or [sim.SIM2_ORDER_CODE]
     sizes = [parse_size(s) for s in args.sizes]
     results = evaluate(codes, args.seeds, sizes, args.duration)
-    print(f"{'order':32s} {'size':8s} {'avg':>6s} {'final':>6s} {'room':>5s} {'earned':>8s}  per-seed avg")
+    print(f"{'order':32s} {'size':8s} {'avg':>6s} {'final':>6s} {'room':>5s} {'earned':>8s}  "
+          f"{'roombas/sum S/sum P':>20s}  per-seed avg")
     for code in codes:
         for size in sizes:
             s = summarize(results[(code, size)])
+            equip = "/".join(f"{v:.1f}" for v in s["equip"])
             print(f"{code[:32]:32s} {size[0]}x{size[1]:<4d} {s['avg_score']:6.2f} {s['score']:6.2f} {s['room']:5.1f} "
-                  f"{s['earned']:8.0f}  {s['scores']}")
+                  f"{s['earned']:8.0f}  {equip:>20s}  {s['scores']}")
     return 0
 
 

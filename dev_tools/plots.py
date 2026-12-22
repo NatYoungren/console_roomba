@@ -113,7 +113,7 @@ def plot_grime_flow(c):
     fig, ax = plt.subplots(figsize=(11, 5))
     ax.plot(c.t, c.col("cleaned_per_s", True), label="cleaned / s", color="#2ca02c", lw=0.9)
     ax.plot(c.t, c.col("regrown_per_s", True), label="regrown / s", color="#d62728", lw=0.9)
-    ax.plot(c.t, c.col("capacity_grime_per_s"), label="theoretical capacity (touch rate x power)",
+    ax.plot(c.t, c.col("capacity_grime_per_s"), label="theoretical capacity (sum of touch rate x power)",
             color="#1f77b4", ls="--", lw=1)
     ax.plot(c.t, c.col("regrowth_per_sec_total"), label="regrowth at full room (config)",
             color="#ff7f0e", ls="--", lw=1)
@@ -127,8 +127,8 @@ def plot_grime_flow(c):
 
 def plot_equipment(c):
     keys = [("room_level", "room level", COLORS["room"]), ("roombas", "roombas", COLORS["roomba"]),
-            ("speed_level", "speed level", COLORS["speed"]),
-            ("power_level", "power level", COLORS["power"])]
+            ("speed_level_mean", "mean speed level", COLORS["speed"]),
+            ("power_level_mean", "mean power level", COLORS["power"])]
     fig, axes = plt.subplots(len(keys), 1, figsize=(11, 8), sharex=True)
     for ax, (key, label, color) in zip(axes, keys):
         ax.step(c.t, c.col(key), where="post", color=color)
@@ -166,7 +166,8 @@ def plot_touches(c):
     axes[1].plot(c.t, c.col("dirty_touch_ratio", True), color="#8c564b", lw=0.8)
     axes[1].set_ylabel("dirty touch ratio")
     axes[2].plot(c.t, c.col("grime_per_dirty_touch", True), color="#17becf", lw=0.8)
-    axes[2].plot(c.t, c.col("power"), color="#d62728", ls="--", lw=1, label="power (max per touch)")
+    axes[2].plot(c.t, c.col("power_mean"), color="#d62728", ls="--", lw=1,
+                 label="mean power (max per touch)")
     axes[2].set_ylabel("grime / dirty touch")
     axes[2].legend(loc="upper left")
     axes[2].set_xlabel(c.xlabel)
@@ -386,9 +387,8 @@ def plot_projection(c):
            if r["observed_avg_income_per_s"]]
     if obs:
         b.scatter(*zip(*obs), color="black", label="observed avg income (completed rooms)", s=22)
-    b.plot(n, [r["room_cost"] for r in rows], label="room price", color="#9467bd")
     b.set_yscale("log")
-    b.set_ylabel("money (/s for income) (log)")
+    b.set_ylabel("income (/s) (log)")
     b.set_xlabel("room level")
     b.legend()
     for ax in (a, b):
@@ -424,15 +424,11 @@ def plot_milestones(c):
 
 def plot_spend(c):
     ups = c.s["upgrades"]
-    rooms = [(st["end_play_time"], st["room_cost"]) for st in c.s["rooms"]
-             if st["room_cost"] and st["end_play_time"] is not None]
-    ev = [(u["play_time"], u["item"], u["cost"]) for u in ups] + \
-         [(t, "room", cost) for t, cost in rooms]
+    ev = sorted((u["play_time"], u["item"], u["cost"]) for u in ups)
     if not ev:
         return
-    ev.sort()
     ts = [0.0] + [e[0] / c.div for e in ev]
-    cats = ("roomba", "speed", "power", "room")
+    cats = ("roomba", "speed", "power")
     cum = {k: [0.0] for k in cats}
     for _, item, cost in ev:
         for k in cats:

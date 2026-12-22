@@ -11,9 +11,9 @@ GLOSSARY = {
             "real_* / session_t are wall-clock seconds (game may run at sim_speed x).",
     "room / stint": "One visit to one room level. rooms[] has one entry per stint.",
     "eligible_at_s": "Seconds into the room when grime fraction first dropped below the "
-                     "clearability threshold (earliest the next room could be bought).",
-    "wait_after_eligible_s": "duration_s - eligible_at_s: time spent clearable before the "
-                             "player advanced (player pacing, not economy).",
+                     "clearability threshold (the room timer starts filling).",
+    "wait_after_eligible_s": "duration_s - eligible_at_s: time from first dropping under the "
+                             "threshold to entering the next room (>= the room timer length).",
     "entry_income_per_s": "Mean income over the first income_window_s of a room "
                           "(fresh room = max grime = best income).",
     "exit_income_per_s": "Mean income over the last income_window_s of a room (steady state).",
@@ -23,7 +23,8 @@ GLOSSARY = {
                                  "upgrades bought during the room; see rooms[].purchases).",
     "front_loaded_share_25pct": "Share of the room's earnings made in its first 25% of time.",
     "clean_to_regrow": "grime_cleaned / grime_regrown in the room; >1 means net progress.",
-    "capacity_grime_per_s": "Theoretical max grime/s removable: touch_rate_est * power.",
+    "capacity_grime_per_s": "Theoretical max grime/s removable: sum over roombas of touch rate * "
+                            "power (the log's capacity_est).",
     "capacity_to_regrowth": "capacity_grime_per_s / regrowth_per_sec_total; <1 means the room "
                             "can never be cleaned even with perfect efficiency.",
     "cleaning_efficiency": "Measured cleaned_per_s / capacity_grime_per_s (drops as the room "
@@ -31,9 +32,10 @@ GLOSSARY = {
     "income_vs_theoretical": "earned_per_s / (capacity * VALUE_PER_GRIME).",
     "money_hoard_ratio": "money on hand / lifetime_earned (unspent share).",
     "money_over_cheapest_item": "money / cheapest next roomba/speed/power price.",
-    "stat_multiplier": "Upgrade's own stat ratio (e.g. speed 3.5->4.0 = 1.143).",
-    "capacity_multiplier": "Change in total cleaning capacity (roombas*speed*power) from the "
-                           "purchase; equals stat_multiplier while other stats are unchanged.",
+    "stat_multiplier": "Upgrade's own stat ratio for that roomba (e.g. speed 3.5->4.0 = 1.143).",
+    "capacity_multiplier": "Change in total cleaning capacity (sum over roombas of touch rate * "
+                           "power) from the purchase; for an upgrade it is diluted by the "
+                           "roombas not upgraded.",
     "cost_per_capacity_pct": "Price per +1% cleaning capacity.",
     "income_seconds_to_afford": "cost / income_before: seconds of income the price represents.",
     "predicted_payback_s": "cost / (baseline income * (capacity_multiplier-1)). Assumes income "
@@ -134,12 +136,12 @@ def render_report(s):
 
     out += ["", "## Rooms", _table(
         ["room", "dur", "clearable@", "wait", "earned", "avg $/s", "entry $/s", "exit $/s",
-         "spike", "clean/regrow", "room cost % cash"],
+         "spike", "clean/regrow"],
         [[str(r["room_level"]) + ("*" if not r["complete"] else ""), fmt_time(r["duration_s"]),
           fmt_time(r["eligible_at_s"]), fmt_time(r["wait_after_eligible_s"]),
           fmt_money(r["earned"]), _f(r["avg_income_per_s"]), _f(r["entry_income_per_s"]),
-          _f(r["exit_income_per_s"]), _f(r["spike_vs_prev_exit"]), _f(r["clean_to_regrow"]),
-          _f(r["room_cost_pct_of_money"], "{:.2f}")] for r in s["rooms"]]),
+          _f(r["exit_income_per_s"]), _f(r["spike_vs_prev_exit"]), _f(r["clean_to_regrow"])]
+         for r in s["rooms"]]),
         "", "`*` = room not completed (run ended / debug jump)."]
 
     out += ["", "## Upgrades by item", _table(

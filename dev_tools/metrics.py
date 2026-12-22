@@ -4,7 +4,7 @@ JSON-serialisable data (lists/dicts of numbers) so reports, CSVs and plots share
 Terminology
   stint     one visit to one room (a room level can repeat in the log if debug jumps were used)
   interval  the span between two consecutive snapshots (~15-20 game seconds)
-  capacity  theoretical grime/s the roombas can remove: touch_rate_est * power
+  capacity  theoretical grime/s the roombas can remove: sum over roombas of touch rate * power
 """
 
 import math
@@ -14,6 +14,7 @@ from datetime import datetime
 from logparse import ITEMS
 
 SCHEMA_VERSION = 1
+STANDARD = "standard"
 INCOME_WINDOW_S = 30.0          # window for entry/exit income of a room
 MONEY_MILESTONES = [x * 10 ** e for e in range(3, 9) for x in (1, 5)]
 INCOME_MILESTONES = [1, 5, 10, 25, 50, 100, 250, 500, 1000]
@@ -117,25 +118,31 @@ class Formulas:
         w, h = self.cfg.get("ROOMBA_W", 2), self.cfg.get("ROOMBA_H", 2)
         snap = log.start.get("snapshot") or (log.snapshots[0] if log.snapshots else None)
         try:
-            per_roomba = snap["touch_rate_est"] / snap["roombas"]
-            return (per_roomba / (snap["speed"] * 2 / math.pi) - h) / w
+            speed_sum = sum(e["speed"] for e in snap["equipment"])
+            return (snap["touch_rate_est"] / (speed_sum * 2 / math.pi) - h) / w
         except (TypeError, KeyError, ZeroDivisionError):
             return 0.5
 
-    def stat(self, item, level):
+    def _mult(self, rtype, key):
+        return self.cfg.get("roomba_types", {}).get(rtype, {}).get(key, 1.0)
+
+    def stat(self, item, level, rtype=STANDARD):
         if item == "roomba":
             return level
         if item == "speed":
-            return self.base_speed + self.speed_step * level
-        return self.base_power + self.power_step * level
+            return (self.base_speed + self.speed_step * level) * self._mult(rtype, "speed_mult")
+        power = (self.base_power + self.power_step * level) * self._mult(rtype, "power_mult")
+        return min(self.cfg.get("MAX_GRIME", math.inf), power)
 
-    def touch_rate(self, roombas, speed_level):
-        w, h = self.cfg.get("ROOMBA_W", 2), self.cfg.get("ROOMBA_H", 2)
-        return (roombas * self.stat("speed", speed_level) * (2 / math.pi)
-                * (h + self.aspect * w))
+    def touch_rate(self, speed_level, rtype=STANDARD):
+        kind = self.cfg.get("roomba_types", {}).get(rtype, {})
+        w = kind.get("width", self.cfg.get("ROOMBA_W", 2))
+        h = kind.get("height", self.cfg.get("ROOMBA_H", 2))
+        return self.stat("speed", speed_level, rtype) * (2 / math.pi) * (h + self.aspect * w)
 
-    def capacity(self, roombas, speed_level, power_level):
-        return self.touch_rate(roombas, speed_level) * self.stat("power", power_level)
+    def capacity(self, equip):
+        """`equip` is a list of [type, speed_level, power_level], one per roomba."""
+        return sum(self.touch_rate(s, t) * self.stat("power", p, t) for t, s, p in equip)
 
 
 def build_timeseries(log, fm):
@@ -145,8 +152,11 @@ def build_timeseries(log, fm):
         nc = s.get("next_cost") or {}
         tiles = s.get("grime_level_tiles") or []
         open_tiles = s.get("open_tiles") or 0
-        capacity = (s.get("touch_rate_est") or 0) * (s.get("power") or 0)
-        affordable_costs = [v for k, v in nc.items() if k != "room" and v]
+        equip = _equip(s)
+        capacity = s.get("capacity_est")
+        if capacity is None:
+            capacity = fm.capacity(equip)
+        affordable_costs = [v for v in nc.values() if v]
         row = {
             "play_time": s["play_time"], "session_t": s.get("session_t"),
             "room_level": s["room_level"], "level_time": s["level_time"],
@@ -157,11 +167,13 @@ def build_timeseries(log, fm):
             "grime_mean_per_tile": s.get("grime_mean_per_tile"),
             "regrowth_rate": s.get("regrowth_rate"),
             "regrowth_per_sec_total": s.get("regrowth_per_sec_total"),
-            "roombas": s.get("roombas"), "speed_level": s.get("speed_level"),
-            "power_level": s.get("power_level"), "speed": s.get("speed"), "power": s.get("power"),
+            "roombas": len(equip),
+            "speed_level_mean": _mean([e[1] for e in equip]),
+            "power_level_mean": _mean([e[2] for e in equip]),
+            "power_mean": _mean([fm.stat("power", e[2], e[0]) for e in equip]),
             "touch_rate_est": s.get("touch_rate_est"),
             "next_cost_roomba": nc.get("roomba"), "next_cost_speed": nc.get("speed"),
-            "next_cost_power": nc.get("power"), "next_cost_room": nc.get("room"),
+            "next_cost_power": nc.get("power"),
             "level_earned": (s.get("level") or {}).get("earned"),
             "interval_dt": iv.get("dt"), "room_changed": iv.get("room_changed"),
             "earned_per_s": iv.get("earned_per_s"), "cleaned_per_s": iv.get("cleaned_per_s"),
@@ -184,9 +196,33 @@ def build_timeseries(log, fm):
     return rows
 
 
+def _mean(values):
+    return div(sum(values), len(values))
+
+
 def _equip(snapshot):
-    return {"roomba": snapshot.get("roombas", 1), "speed": snapshot.get("speed_level", 0),
-            "power": snapshot.get("power_level", 0)}
+    """Per-roomba [type, speed_level, power_level] from a snapshot (logs written before upgrades
+    became per-roomba only have global levels, which then apply to every roomba)."""
+    eq = snapshot.get("equipment")
+    if eq is None:
+        eq = [{"speed_level": snapshot.get("speed_level", 0),
+               "power_level": snapshot.get("power_level", 0)}] * snapshot.get("roombas", 1)
+    return [[e.get("type", STANDARD), e["speed_level"], e["power_level"]] for e in eq]
+
+
+def _equip_summary(equip):
+    return {"roomba": len(equip), "speed": [e[1] for e in equip], "power": [e[2] for e in equip]}
+
+
+def _apply(equip, rec):
+    """Update `equip` in place for a purchase or sell record."""
+    if rec["event"] == "sell":
+        if 0 <= rec["roomba"] < len(equip):
+            del equip[rec["roomba"]]
+    elif rec["item"] == "roomba":
+        equip.append([rec.get("roomba_type", STANDARD), 0, 0])
+    elif 0 <= rec["roomba"] < len(equip):
+        equip[rec["roomba"]][1 if rec["item"] == "speed" else 2] = rec["level"]
 
 
 def _segment(log):
@@ -198,13 +234,14 @@ def _segment(log):
 
     def open_stint(rec, cause, lifetime):
         return {
-            "start": rec, "cause": cause, "equip_entry": dict(equip),
-            "entry_lifetime": lifetime, "snaps": [], "purchases": [], "advance": None,
-            "threshold": None, "end_reason": None, "end_rec": None,
+            "start": rec, "cause": cause, "equip_entry": _equip_summary(equip),
+            "entry_lifetime": lifetime, "snaps": [], "purchases": [], "equip_steps": [],
+            "advance": None, "threshold": None, "end_reason": None, "end_rec": None,
         }
 
     def close(reason, rec):
-        cur["end_reason"], cur["end_rec"], cur["equip_exit"] = reason, rec, dict(equip)
+        cur["end_reason"], cur["end_rec"], cur["equip_exit"] = (
+            reason, rec, _equip_summary(equip))
         stints.append(cur)
 
     if not log.start:
@@ -213,11 +250,16 @@ def _segment(log):
     last = log.start
     for rec in log.events:
         ev = rec["event"]
-        if ev == "purchase":
-            equip[rec["item"]] = rec["level"]
-            cur["purchases"].append(rec)
+        if ev in ("purchase", "sell"):
+            before = [list(e) for e in equip]
+            _apply(equip, rec)
+            if ev == "purchase":
+                cur["purchases"].append(rec)
+                cur["equip_steps"].append((before, [list(e) for e in equip]))
         elif ev == "snapshot":
             cur["snaps"].append(rec)
+            if "equipment" in rec:      # resync in case equipment changed without a record
+                equip[:] = _equip(rec)
         elif ev == "threshold_reached" and cur["threshold"] is None:
             cur["threshold"] = rec
         elif ev == "room_advance":
@@ -268,8 +310,7 @@ def build_stints(log):
                  for (t0, e0), (t1, e1) in zip(curve, curve[1:]) if t1 > t0]
         thr = st["threshold"]
         adv = st["advance"] or {}
-        cost = adv.get("cost")
-        money_exit = (adv["money"] + cost) if adv and cost is not None else None
+        money_exit = adv.get("money")
         eligible_at = summ.get("eligible_at")
         money_elig = thr["money"] if thr else None
         end_t = st["end_rec"].get("play_time") if st["end_rec"] else None
@@ -297,12 +338,9 @@ def build_stints(log):
             "grime_cleaned": summ.get("grime_cleaned"), "grime_regrown": summ.get("grime_regrown"),
             "clean_to_regrow": div(summ.get("grime_cleaned"), summ.get("grime_regrown")),
             "touches": summ.get("touches"),
-            "room_cost": cost, "money_at_entry": start.get("money"),
+            "money_at_entry": start.get("money"),
             "money_at_eligible": money_elig,
             "money_before_advance": money_exit,
-            "room_cost_pct_of_money": (100 * div(cost, money_exit)) if cost is not None else None,
-            "room_affordable_when_eligible": (money_elig >= cost) if None not in (money_elig, cost)
-            else None,
             "lifetime_earned_at_entry": st["entry_lifetime"],
             "equipment_entry": st["equip_entry"], "equipment_exit": st["equip_exit"],
             "purchases": len(st["purchases"]),
@@ -316,6 +354,7 @@ def build_stints(log):
             "peak_income_per_s": max((r for _, r in rates), default=None),
             "min_income_per_s": min((r for _, r in rates), default=None),
             "_curve": curve, "_rates": rates, "_purchases": st["purchases"],
+            "_equip_steps": st["equip_steps"],
         })
         if exit_income is not None:
             prev_exit_income = exit_income
@@ -326,6 +365,15 @@ def public_stints(stints):
     return [{k: v for k, v in s.items() if not k.startswith("_")} for s in stints]
 
 
+def _level_of(equip, item, idx):
+    """Current level of `item` for the roomba at `idx` (the roomba count for item 'roomba')."""
+    if item == "roomba":
+        return len(equip)
+    if idx is None or idx >= len(equip):
+        return None
+    return equip[idx][1 if item == "speed" else 2]
+
+
 def build_upgrades(log, fm, stints, rows):
     snaps = log.snapshots
     lifetime_curve = [(r["play_time"], r["lifetime_earned"]) for r in rows
@@ -333,24 +381,22 @@ def build_upgrades(log, fm, stints, rows):
     start_snap = log.start.get("snapshot") or {}
     if start_snap:
         lifetime_curve.insert(0, (start_snap["play_time"], start_snap.get("lifetime_earned", 0.0)))
-    cum = _equip(start_snap)
-    cap0 = fm.capacity(cum["roomba"], cum["speed"], cum["power"])
-
-    def cap_now():
-        return fm.capacity(cum["roomba"], cum["speed"], cum["power"])
+    cap0 = fm.capacity(_equip(start_snap))
 
     out = []
     for st in stints:
         curve, rates = st["_curve"], st["_rates"]
         times = [c[0] for c in curve]
-        for p in st["_purchases"]:
+        for p, (eq_before, eq_after) in zip(st["_purchases"], st["_equip_steps"]):
             item, lvl, cost = p["item"], p["level"], p["cost"]
             t = p["level_time"]
-            before, after = fm.stat(item, lvl - 1), fm.stat(item, lvl)
+            idx = p.get("roomba")
+            rtype = eq_after[idx][0] if idx is not None and idx < len(eq_after) else STANDARD
+            before, after = fm.stat(item, lvl - 1, rtype), fm.stat(item, lvl, rtype)
             mult = div(after, before)
-            cap_before = cap_now()
-            cum[item] = lvl
-            cap_after = cap_now()
+            cap_before = fm.capacity(eq_before)
+            cap_after = fm.capacity(eq_after)
+            cap_mult = div(cap_after, cap_before)
             money_before = p["money"] + cost
             # income just before vs just after the purchase
             base = after_rate = None
@@ -362,27 +408,26 @@ def build_upgrades(log, fm, stints, rows):
                                          for q in st["_purchases"] if q is not p)
                     after_rate = (e1 - e0) / (t1 - t0) if clean_span else None
                     break
-            predicted_gain = base * (mult - 1) if base is not None and mult else None
-            # how long the item was affordable before it was bought
+            predicted_gain = base * (cap_mult - 1) if base is not None and cap_mult else None
+            # how long this purchase was affordable before it was made
             aff_t = aff_real = None
             for s in snaps:
                 if s["play_time"] > p["play_time"]:
                     break
-                if _equip(s)[item] == lvl - 1:
-                    nc = (s.get("next_cost") or {}).get(item)
-                    if nc is not None and s["money"] >= nc:
-                        aff_t, aff_real = s["play_time"], s.get("session_t")
-                        break
+                if _level_of(_equip(s), item, idx) == lvl - 1 and s["money"] >= cost:
+                    aff_t, aff_real = s["play_time"], s.get("session_t")
+                    break
             out.append({
                 "index": len(out), "item": item, "level": lvl, "cost": cost,
+                "roomba_index": idx,
                 "play_time": p["play_time"], "room_level": p["room_level"], "level_time": t,
                 "stint_index": st["index"], "money_before": money_before,
                 "cost_pct_of_money": 100 * div(cost, money_before),
                 "lifetime_earned_at": interp(lifetime_curve, p["play_time"]),
                 "stat_before": before, "stat_after": after, "stat_multiplier": mult,
-                "capacity_multiplier": div(cap_after, cap_before),
+                "capacity_multiplier": cap_mult,
                 "capacity_vs_start": div(cap_after, cap0),
-                "cost_per_capacity_pct": div(cost, (mult - 1) * 100) if mult else None,
+                "cost_per_capacity_pct": div(cost, (cap_mult - 1) * 100) if cap_mult else None,
                 "baseline_income_per_s": base,
                 "income_seconds_to_afford": div(cost, base),
                 "predicted_gain_per_s": predicted_gain,
@@ -425,24 +470,31 @@ def build_milestones(log, fm, rows, stints, upgrades):
     lifetime_curve = [(r["play_time"], r["lifetime_earned"]) for r in rows
                       if r["lifetime_earned"] is not None]
     real_curve = [(r["play_time"], r["session_t"]) for r in rows if r["session_t"] is not None]
-    first = {}
+    seen = set()
     for u in upgrades:
-        first.setdefault(u["item"], u)
-        label = {"roomba": f"roomba #{u['level']}", "speed": f"speed L{u['level']}",
-                 "power": f"power L{u['level']}"}[u["item"]]
-        important = (u["item"] == "roomba" or u["item"] == "power" or u["maxed"]
-                     or u["level"] in (1, 5, 10))
+        first_at_level = (u["item"], u["level"]) not in seen
+        seen.add((u["item"], u["level"]))
+        label = {"roomba": f"roomba #{u['level']}", "speed": f"speed L{u['level']} (first roomba)",
+                 "power": f"power L{u['level']} (first roomba)"}[u["item"]]
+        # upgrades are per roomba: only the first roomba to reach a level is a milestone
+        important = u["item"] == "roomba" or (first_at_level and (
+            u["item"] == "power" or u["maxed"] or u["level"] in (1, 5, 10)))
         if important:
             add(f"{u['item']}_{u['level']}", f"bought {label}", u["play_time"],
                 interp(real_curve, u["play_time"]), u["room_level"], u["lifetime_earned_at"],
                 u["money_before"] - u["cost"], category="upgrade", maxed=u["maxed"])
-    if len({u["item"] for u in upgrades if u["maxed"]}) == len(ITEMS):
-        last = max((u for u in upgrades if u["maxed"]), key=lambda u: u["play_time"])
-        add("all_upgrades_maxed", "all shop upgrades maxed", last["play_time"],
+    final_eq = stints[-1]["equipment_exit"] if stints else None
+    maxes = fm.max_levels
+    if (upgrades and final_eq and None not in maxes.values()
+            and final_eq["roomba"] == maxes["roomba"]
+            and all(lv == maxes["speed"] for lv in final_eq["speed"])
+            and all(lv == maxes["power"] for lv in final_eq["power"])):
+        last = max(upgrades, key=lambda u: u["play_time"])
+        add("all_upgrades_maxed", "every roomba owned and fully upgraded", last["play_time"],
             interp(real_curve, last["play_time"]), last["room_level"], last["lifetime_earned_at"],
             category="upgrade")
     for st in stints:
-        if st["entry_cause"] == "purchase" or st["index"] == 0:
+        if st["entry_cause"] == "advance" or st["index"] == 0:
             add(f"room_{st['room_level']}", f"entered room {st['room_level']}",
                 st["start_play_time"], interp(real_curve, st["start_play_time"]),
                 st["room_level"], st["lifetime_earned_at_entry"], st["money_at_entry"],
@@ -481,10 +533,9 @@ def build_economy(log, fm, rows, stints, upgrades):
     final = (log.end or {}).get("snapshot") or (log.snapshots[-1] if log.snapshots else {})
     earned = (final.get("lifetime_earned", 0.0)) - start_snap.get("lifetime_earned", 0.0)
     spend = {item: sum(u["cost"] for u in upgrades if u["item"] == item) for item in ITEMS}
-    spend["room"] = sum(s["room_cost"] or 0 for s in stints)
     total_spent = sum(spend.values())
     afford = {}
-    for item in ITEMS + ("room",):
+    for item in ITEMS:
         flags = [(r[f"next_cost_{item}"], r["money"]) for r in rows
                  if r[f"next_cost_{item}"] is not None]
         afford[item] = div(sum(1 for c, m in flags if m >= c), len(flags)) if flags else None
@@ -510,28 +561,26 @@ def build_projection(log, fm, rows, stints):
     if not cfg or not fm.max_room:
         return {"rows": [], "notes": ["no config available"]}
     tiles = median([r["open_tiles"] for r in log.snapshots if r.get("open_tiles")]) or 0
-    cap_max = fm.capacity(fm.max_levels["roomba"] or 1, fm.max_levels["speed"] or 0,
-                          fm.max_levels["power"] or 0)
+    cap_max = fm.capacity([[STANDARD, fm.max_levels["speed"] or 0, fm.max_levels["power"] or 0]]
+                          * (fm.max_levels["roomba"] or 1))
     late = [r["cleaning_efficiency"] for r in rows[-max(5, len(rows) // 5):]
             if r["cleaning_efficiency"] is not None]
     eff = median(late) if late else None
     completed = {s["room_level"]: s for s in stints if s["complete"] and not s["debug_affected"]}
-    out, cum_cost = [], 0
+    out = []
     for n in range(1, fm.max_room + 1):
         regrow = cfg["BASE_GRIME_RATE"] * cfg["RATE_GROWTH"] ** (n - 1) * tiles
-        cost = round(cfg["ROOM_COST_BASE"] * cfg["ROOM_COST_GROWTH"] ** (n - 1))
         ceiling = fm.value * min(cap_max, regrow) if eff is None else \
             fm.value * min(cap_max * eff, regrow)
         out.append({
-            "room_level": n, "regrowth_per_sec_total": regrow, "room_cost": cost,
-            "cumulative_room_cost": cum_cost, "capacity_at_max_upgrades": cap_max,
+            "room_level": n, "regrowth_per_sec_total": regrow,
+            "capacity_at_max_upgrades": cap_max,
             "capacity_to_regrowth_at_max": div(cap_max, regrow),
-            "income_ceiling_per_s": ceiling, "room_cost_in_ceiling_income_s": div(cost, ceiling),
+            "income_ceiling_per_s": ceiling,
             "observed_avg_income_per_s": (completed[n]["avg_income_per_s"] if n in completed
                                           else None),
             "observed_duration_s": completed[n]["duration_s"] if n in completed else None,
         })
-        cum_cost += cost
     parity = next((r["room_level"] for r in out if r["capacity_to_regrowth_at_max"] < 1), None)
     parity_eff = next((r["room_level"] for r in out
                        if eff and r["capacity_to_regrowth_at_max"] * eff < 1), None)
@@ -563,13 +612,6 @@ def build_observations(log, fm, rows, stints, upgrades, economy, projection, run
             f"Median {hoard:.0%} of lifetime earnings sat unspent; money is not the progression "
             "gate (check clearability threshold / grime instead).",
             median_hoard_ratio=hoard, final_hoard_ratio=economy["final_money_hoard_ratio"])
-    cheap = [s for s in done if s["room_cost_pct_of_money"] is not None]
-    if cheap and median([s["room_cost_pct_of_money"] for s in cheap]) < 5:
-        add("room_cost_negligible", "warn",
-            "Room price is a trivial share of cash on hand when advancing (median "
-            f"{median([s['room_cost_pct_of_money'] for s in cheap]):.2f}%); only the grime "
-            "threshold gates room progression.",
-            median_pct=median([s["room_cost_pct_of_money"] for s in cheap]))
     if len(done) >= 3:
         med = median([s["duration_s"] for s in done])
         slow = [s for s in done if s["duration_s"] > 2 * med]
@@ -583,7 +625,7 @@ def build_observations(log, fm, rows, stints, upgrades, economy, projection, run
     if lag:
         add("waiting_after_eligible", "info",
             f"{len(lag)} room(s) spent >50% of their time already clearable before advancing "
-            "(player pacing, not economy): "
+            "(grime hovering around the threshold, so the room timer kept draining): "
             + ", ".join(f"R{s['room_level']}" for s in lag),
             rooms=[s["room_level"] for s in lag])
     spikes = [(s["room_level"], s["spike_vs_prev_exit"]) for s in stints
@@ -620,9 +662,13 @@ def build_observations(log, fm, rows, stints, upgrades, economy, projection, run
                 "became affordable.", median_lag_s=median(lags))
         maxed = [u for u in upgrades if u["maxed"]]
         if maxed:
+            firsts = {}
+            for u in maxed:
+                firsts.setdefault(u["item"], u)
             add("maxed_items", "info", "Maxed: " + ", ".join(
-                f"{u['item']} at {fmt_time(u['play_time'])} (R{u['room_level']})" for u in maxed),
-                items={u["item"]: u["play_time"] for u in maxed})
+                f"{item} x{sum(1 for u in maxed if u['item'] == item)}, first at "
+                f"{fmt_time(u['play_time'])} (R{u['room_level']})" for item, u in firsts.items()),
+                items={item: u["play_time"] for item, u in firsts.items()})
     p = projection.get("first_room_where_regrowth_exceeds_max_capacity")
     pe = projection.get("first_room_where_regrowth_exceeds_effective_capacity")
     if p or pe:
@@ -657,7 +703,7 @@ def build_run(log, rows, stints):
         "debug_used": any(e.get("debug_used") for e in log.events),
         "final_room_level": final.get("room_level"), "rooms_completed": sum(
             1 for s in stints if s["complete"]),
-        "final_equipment": _equip(final) if final else None,
+        "final_equipment": _equip_summary(_equip(final)) if final else None,
         "lifetime_earned": final.get("lifetime_earned"),
         "final_income_per_s": final.get("income_per_sec"),
         "warnings": list(log.warnings),

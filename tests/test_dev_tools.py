@@ -13,7 +13,7 @@ from console_roomba.gamelog import GameLogger  # noqa: E402
 import analyze_log  # noqa: E402
 import compare_logs  # noqa: E402
 from logparse import load_log  # noqa: E402
-from metrics import analyze, clean, crossing, interp  # noqa: E402
+from metrics import Formulas, _equip, analyze, clean, crossing, interp  # noqa: E402
 
 
 def play_session(directory, seconds=1500, seed=3):
@@ -22,14 +22,17 @@ def play_session(directory, seconds=1500, seed=3):
     logger = GameLogger(game, directory)
     logger.start()
     game.money = 5000.0                      # plain assignment: not flagged as debug money
+    sold = False
     for i in range(int(seconds / 0.5)):
         game.update(0.5)
         logger.tick()
         if i % 10 == 0:
-            for key in (G.ROOMBA, G.POWER, G.SPEED):
-                game.buy(key)
-            if game.can_advance():
-                game.buy(G.ROOM)
+            game.buy_roomba()
+            for key in (G.POWER, G.SPEED):
+                lowest = min(game.roombas, key=lambda r: r.level(key))
+                game.buy_upgrade(lowest, key)
+        if not sold and len(game.roombas) >= 3:
+            sold = game.sell_roomba(game.roombas[0])[0]     # exercises index shifts after a sale
     logger.close()
     return logger.path
 
@@ -72,14 +75,23 @@ class DevToolsTests(unittest.TestCase):
         for u in ups:
             self.assertGreater(u["capacity_multiplier"], 1.0)
             self.assertGreaterEqual(u["money_before"], u["cost"])
-        spent = sum(u["cost"] for u in ups) + sum(r["room_cost"] or 0 for r in self.summary["rooms"])
+        spent = sum(u["cost"] for u in ups)
         self.assertEqual(self.summary["economy"]["total_spent"], spent)
 
-    def test_projection_uses_config(self):
-        rows = self.summary["projection"]["rows"]
-        self.assertEqual(len(rows), G.MAX_ROOM_LEVEL)
-        self.assertAlmostEqual(rows[2]["room_cost"], G.ROOM_COST_BASE * G.ROOM_COST_GROWTH ** 2,
-                               delta=0.5)
+    def test_final_equipment_matches_log(self):
+        final = load_log(self.path).end["snapshot"]["equipment"]
+        eq = self.summary["run"]["final_equipment"]
+        self.assertEqual(eq, {"roomba": len(final), "speed": [e["speed_level"] for e in final],
+                              "power": [e["power_level"] for e in final]})
+        self.assertEqual(self.summary["rooms"][-1]["equipment_exit"], eq)
+
+    def test_capacity_formula_matches_logged_capacity(self):
+        log = load_log(self.path)
+        snap = log.end["snapshot"]
+        self.assertAlmostEqual(Formulas(log).capacity(_equip(snap)), snap["capacity_est"], places=6)
+
+    def test_projection_covers_every_room(self):
+        self.assertEqual(len(self.summary["projection"]["rows"]), G.MAX_ROOM_LEVEL)
 
     def test_summary_is_json_serialisable(self):
         json.dumps(clean(self.summary), allow_nan=False)
