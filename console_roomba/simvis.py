@@ -40,8 +40,8 @@ class SimApp(App):
         filled = int(self.fraction * bar_w)
         self.put(y, len(text), "[" + "#" * filled + "-" * (bar_w - filled) + "]")
 
-    def hint_bar(self, text):
-        super().hint_bar("Sim in progress   [Q] Abort")
+    def room_hint_bar(self):
+        self.hint_bar("Sim in progress   [Q] Abort")
 
 
 class SimView:

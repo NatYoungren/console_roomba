@@ -7,7 +7,8 @@ import math
 import random
 from dataclasses import dataclass
 
-# Terminal cells are ~2x taller than wide, so 4x2 looks square on screen.
+# Footprint of the standard roomba. Terminal cells are ~2x taller than wide, so 4x2 looks
+# square on screen; other types set their own size in ROOMBA_TYPES.
 ROOMBA_W = 2
 ROOMBA_H = 2
 
@@ -37,16 +38,18 @@ RATE_GROWTH = 1.20          # regrowth multiplier for each further room
 VALUE_PER_GRIME = 0.25      # money earned per unit of grime cleaned
 START_GRIME = (3.6, 4.0)    # every room starts at/near max grime
 
-# The next room unlocks once the current room's grime is below a threshold (a fraction of
-# the grime bar). It starts at THRESHOLD_START and rises by THRESHOLD_PER_MINUTE for every
-# minute spent in the room, up to THRESHOLD_MAX, so a room can always be finished eventually.
+# The next room starts automatically once the current room's grime has been below a threshold
+# (a fraction of the grime bar) for ADVANCE_SECONDS. The threshold starts at THRESHOLD_START
+# and rises by THRESHOLD_PER_MINUTE for every minute spent in the room, up to THRESHOLD_MAX,
+# so a room can always be finished eventually.
 MAX_ROOM_LEVEL = 50
 THRESHOLD_START = 0.15
 THRESHOLD_PER_MINUTE = 0.01
 THRESHOLD_MAX = 0.25
-# Buying the next room is cheap on purpose: the grime threshold is the real gate.
-ROOM_COST_BASE = 40
-ROOM_COST_GROWTH = 1.2
+ADVANCE_SECONDS = 3.0
+# While grime is back above the threshold the timer drains at this fraction of its fill
+# speed, so a brief bounce doesn't throw away all progress.
+ADVANCE_DRAIN = 0.25
 # Grime at or above GRIME_LEVEL_THRESHOLDS[i] displays as level i + 1 (0 = clean).
 # Each visual level is exactly 1.0 grime wide (the top one is narrower), so removing
 # >= 1.0 grime from a dirty tile always lowers it by at least one visual level.
@@ -69,8 +72,46 @@ BASE_POWER = MIN_CLEAN_PER_TOUCH
 POWER_STEP = 0.5
 POWER_MAX_LEVEL = 6
 MAX_ROOMBAS = 8
+SELL_REFUND = 0.5           # share of a roomba's total investment (price + upgrades) returned
 
-ROOMBA, SPEED, POWER, ROOM = "roomba", "speed", "power", "room"
+
+# Juumba steering: every REDIRECT_BASE_INTERVAL * REDIRECT_DECAY ** (level - 1) seconds it turns
+# towards the 8-way line of sight (up to REDIRECT_RANGE cells) holding the most grime.
+REDIRECT_MAX_LEVEL = 5
+REDIRECT_BASE_INTERVAL = 12.0
+REDIRECT_DECAY = 0.75
+REDIRECT_RANGE = 12
+
+# Boomba burst: cleans every floor tile inside an ellipse that looks like a circle of this radius
+# (in cell widths) on screen. It fires every PULSE_BASE_INTERVAL * PULSE_DECAY ** level seconds;
+# the Collide upgrade also fires it on every bounce, and each Bump level scales the radius of
+# bounces off other roombas (1.5x at level 1 up to 2.0x).
+PULSE_BASE_INTERVAL = 8.0
+PULSE_DECAY = 0.75
+PULSE_MAX_LEVEL = 5
+AOE_BASE_RADIUS = 3.0
+AOE_RADIUS_STEP = 0.8
+AOE_SIZE_MAX_LEVEL = 5
+AOE_POWER_MAX_LEVEL = POWER_MAX_LEVEL
+BUMP_BASE_MULT = 1.25
+BUMP_STEP = 0.25
+BUMP_MAX_LEVEL = 3
+
+ROOMBA, SPEED, POWER = "roomba", "speed", "power"
+REDIRECT, AOE_SIZE, AOE_POWER = "redirect", "aoe_size", "aoe_power"
+PULSE, COLLIDE, BUMP = "pulse", "collide", "bump"
+# Upgrade `key` is stored on a roomba as the `{key}_level` field.
+UPGRADES = (SPEED, POWER, REDIRECT, AOE_SIZE, AOE_POWER, PULSE, COLLIDE, BUMP)
+UPGRADE_COST = {SPEED: (25, 1.6), POWER: (30, 2.4), REDIRECT: (60, 2.0),
+                AOE_SIZE: (40, 1.8), AOE_POWER: (30, 2.4), PULSE: (40, 1.8),
+                COLLIDE: (80, 1.0), BUMP: (50, 2.0)}   # per-roomba (base, growth per level)
+UPGRADE_MAX_LEVEL = {SPEED: SPEED_MAX_LEVEL, POWER: POWER_MAX_LEVEL, REDIRECT: REDIRECT_MAX_LEVEL,
+                     AOE_SIZE: AOE_SIZE_MAX_LEVEL, AOE_POWER: AOE_POWER_MAX_LEVEL,
+                     PULSE: PULSE_MAX_LEVEL, COLLIDE: 1, BUMP: BUMP_MAX_LEVEL}
+# Upgrades that cannot be bought until another one has been.
+UPGRADE_REQUIRES = {BUMP: COLLIDE}
+ROOMBA_BASE_COST = 100
+ROOMBA_COST_GROWTH = 2.4    # per roomba already owned
 
 OFFLINE_CAP_SECONDS = 8 * 3600
 OFFLINE_STEP = 30.0
@@ -120,15 +161,107 @@ class Settings:
         return s
 
 
+@dataclass(frozen=True)
+class RoombaType:
+    key: str
+    name: str
+    blurb: str
+    unlock_room: int        # highest room level reached that unlocks buying this type
+    price_mult: float
+    speed_mult: float
+    power_mult: float       # keep >= 1 so every touch still lowers a visual grime level
+    width: int
+    height: int
+    upgrades: tuple         # which UPGRADES can be bought for this type
+    octant_bias: float = 0.0    # chance a new heading is snapped to one of the 8 compass directions
+
+
+STANDARD, BOOMBA, JUUMBA = "standard", "boomba", "juumba"
+ROOMBA_TYPES = {t.key: t for t in (
+    RoombaType(STANDARD, "Standard", "A reliable all-rounder.", 1, 1.0, 1.0, 1.0,
+               ROOMBA_W, ROOMBA_H, (SPEED, POWER)),
+    RoombaType(BOOMBA, "Boomba", "Tiny. Periodically bursts, cleaning the area around it.", 5, 1.5, 1.2, 1.0,
+               1, 1, (SPEED, PULSE, AOE_SIZE, AOE_POWER, COLLIDE, BUMP)),
+    RoombaType(JUUMBA, "Juumba", "Big and prefers 8-way travel. Can learn to steer towards dirt.", 10,
+               2.0, 0.85, 1.0, 3, 3, (SPEED, POWER, REDIRECT), octant_bias=0.8),
+)}
+
+
 @dataclass
 class Roomba:
     x: float
     y: float
     angle: float  # heading in "visual" space (radians, +y is down the screen)
+    type: str = STANDARD
+    speed_level: int = 0
+    power_level: int = 0
+    invested: float = 0.0   # money spent on it (price + upgrades); the basis of its sell value
+    redirect_level: int = 0
+    aoe_size_level: int = 0
+    aoe_power_level: int = 0
+    pulse_level: int = 0
+    collide_level: int = 0
+    bump_level: int = 0
+    redirect_timer: float = 0.0     # seconds until the next redirect; not saved
+    pulse_timer: float = PULSE_BASE_INTERVAL    # seconds until the next burst; not saved
 
     @property
     def heading(self):
         return math.cos(self.angle), math.sin(self.angle)
+
+    @property
+    def kind(self):
+        return ROOMBA_TYPES[self.type]
+
+    @property
+    def width(self):
+        return self.kind.width
+
+    @property
+    def height(self):
+        return self.kind.height
+
+    @property
+    def upgrades(self):
+        return self.kind.upgrades
+
+    def speed_at(self, level):
+        return (BASE_SPEED + SPEED_STEP * level) * self.kind.speed_mult
+
+    def power_at(self, level):
+        return min(MAX_GRIME, (BASE_POWER + POWER_STEP * level) * self.kind.power_mult)
+
+    def redirect_interval_at(self, level):
+        """Seconds between redirects, or None while the upgrade isn't bought."""
+        return REDIRECT_BASE_INTERVAL * REDIRECT_DECAY ** (level - 1) if level > 0 else None
+
+    def aoe_radius_at(self, level):
+        return AOE_BASE_RADIUS + AOE_RADIUS_STEP * level
+
+    def aoe_power_at(self, level):
+        return min(MAX_GRIME, BASE_POWER + POWER_STEP * level)
+
+    def pulse_interval_at(self, level):
+        return PULSE_BASE_INTERVAL * PULSE_DECAY ** level
+
+    def bump_mult_at(self, level):
+        """Radius multiplier for bounces off other roombas."""
+        return BUMP_BASE_MULT + BUMP_STEP * level if level else 1.0
+
+    @property
+    def speed(self):
+        return self.speed_at(self.speed_level)
+
+    @property
+    def power(self):
+        return self.power_at(self.power_level)
+
+    @property
+    def bursts(self):
+        return PULSE in self.upgrades
+
+    def level(self, key):
+        return getattr(self, f"{key}_level")
 
 
 class Room:
@@ -269,7 +402,7 @@ class Game:
         """`room` wins; else a generated room if width/height are given; else the default room."""
         self.rng = random.Random(seed)
         self.settings = settings or Settings()
-        self.roomba_w, self.roomba_h = ROOMBA_W, ROOMBA_H
+        self.best_room = 1          # highest room level reached; unlocks roomba types
         if room is not None:
             self.room = room
         elif width is not None and height is not None:
@@ -279,7 +412,6 @@ class Game:
         self.roombas = []
         self.money = 0.0
         self.lifetime_earned = 0.0
-        self.levels = {SPEED: 0, POWER: 0}
         self.room_level = 1
         self.income_per_sec = 0.0
         self.play_time = 0.0
@@ -290,6 +422,8 @@ class Game:
         self.debug_money = 0.0
         self.debug_used = False     # a debug key changed money or room level this session
         self.on_event = None        # optional callback(name, data), used by the game log
+        self.room_size_provider = None  # optional () -> (width, height) for automatically entered rooms
+        self.advance_progress = 0.0     # seconds towards the next room, 0..ADVANCE_SECONDS
         self.room.grime_rate = grime_rate_for_level(self.room_level)
         self._randomize_grime()
         self._reset_level_stats()
@@ -351,27 +485,33 @@ class Game:
             hist[grime_level(room.grime[y][x])] += 1
         income = self.income_per_sec
         costs, eta = {}, {}
-        for key in (ROOMBA, SPEED, POWER, ROOM):
-            if self.is_maxed(key):
-                costs[key] = eta[key] = None
+        for key in (ROOMBA, SPEED, POWER):
+            costs[key] = self.cheapest_cost(key)
+            if costs[key] is None:
+                eta[key] = None
             else:
-                costs[key] = self.cost(key)
                 gap = max(0.0, costs[key] - self.money)
                 eta[key] = round(gap / income, 1) if income > 0 else None
         return {
             "play_time": self.play_time, "level_time": self.level_time,
-            "room_level": self.room_level, "money": self.money,
+            "room_level": self.room_level, "best_room": self.best_room, "money": self.money,
             "lifetime_earned": self.lifetime_earned, "debug_money": self.debug_money,
             "income_per_sec": income,
             "grime_total": room.total_grime(), "grime_fraction": self.grime_fraction(),
             "grime_mean_per_tile": room.total_grime() / cells,
             "grime_level_tiles": hist, "open_tiles": cells,
             "threshold": self.threshold, "can_advance": self.can_advance(),
+            "advance_progress": self.advance_progress,
             "regrowth_rate": room.grime_rate,
             "regrowth_per_sec_total": room.grime_rate * cells,
-            "roombas": len(self.roombas), "speed_level": self.levels[SPEED],
-            "power_level": self.levels[POWER], "speed": self.speed, "power": self.power,
-            "touch_rate_est": self.touch_rate() * len(self.roombas),
+            "roombas": len(self.roombas),
+            "equipment": [{"type": r.type, "speed_level": r.speed_level,
+                           "power_level": r.power_level, "speed": r.speed, "power": r.power,
+                           **{f"{k}_level": r.level(k) for k in r.upgrades
+                              if k not in (SPEED, POWER)}}
+                          for r in self.roombas],
+            "touch_rate_est": sum(self.touch_rate(r) for r in self.roombas),
+            "capacity_est": sum(self.touch_rate(r) * r.power for r in self.roombas),
             "next_cost": costs, "afford_eta_s": eta,
             "counters": {"grime_cleaned": self.grime_cleaned,
                          "grime_regrown": self.grime_regrown,
@@ -382,7 +522,9 @@ class Game:
     def _generate_room(self, width, height):
         width = int(clamp(width, MIN_ROOM_W, MAX_ROOM_W))
         height = int(clamp(height, MIN_ROOM_H, MAX_ROOM_H))
-        clearance = max(self.roomba_w, self.roomba_h) + 1
+        # Gaps fit the biggest roomba type the player can own, plus a cell of slack.
+        clearance = 1 + max(max(k.width, k.height) for k in ROOMBA_TYPES.values()
+                            if self.type_unlocked(k.key))
         return Room(width, height, generate_obstacles(width, height, self.rng, clearance))
 
     def _randomize_grime(self):
@@ -399,6 +541,7 @@ class Game:
         return progress_threshold(self.level_time)
 
     def can_advance(self):
+        """True while the grime is under the threshold and a further room exists."""
         return self.room_level < MAX_ROOM_LEVEL and self.grime_fraction() < self.threshold
 
     def new_room(self, width, height, cause="debug"):
@@ -406,118 +549,162 @@ class Game:
         Money and upgrades are kept; existing roombas are re-placed in the new room."""
         if cause == "debug":
             self.debug_used = True
-        count = len(self.roombas)
+        self.best_room = max(self.best_room, self.room_level)
         self.room = self._generate_room(width, height)
         self.room.grime_rate = grime_rate_for_level(self.room_level)
         self._randomize_grime()
         self._reset_level_stats()
-        self.roombas = []
-        for _ in range(max(1, count)):
-            if not self.spawn_roomba():
+        self.advance_progress = 0.0
+        old, self.roombas = self.roombas, []
+        for r in old:
+            if not self._place(r):
                 break
+        if not self.roombas:
+            self.spawn_roomba()
         self._emit("room_new", cause=cause, room_level=self.room_level,
                    width=self.room.width, height=self.room.height,
                    open_tiles=len(self.room.open_cells), obstacles=len(self.room.obstacles),
                    regrowth_rate=self.room.grime_rate, grime_fraction=self.grime_fraction())
-
-    @property
-    def speed(self):
-        return BASE_SPEED + SPEED_STEP * self.levels[SPEED]
-
-    @property
-    def power(self):
-        return BASE_POWER + POWER_STEP * self.levels[POWER]
-
-    def level(self, key):
-        if key == ROOM:
-            return self.room_level
-        return len(self.roombas) if key == ROOMBA else self.levels[key]
-
-    def max_level(self, key):
-        return {ROOMBA: MAX_ROOMBAS, SPEED: SPEED_MAX_LEVEL, POWER: POWER_MAX_LEVEL,
-                ROOM: MAX_ROOM_LEVEL}[key]
 
     def set_room_level(self, level, width=None, height=None, cause="debug"):
         """Jump to room `level` and start a fresh room there."""
         self.room_level = int(clamp(level, 1, MAX_ROOM_LEVEL))
         self.new_room(width or self.room.width, height or self.room.height, cause)
 
-    def is_maxed(self, key):
-        return self.level(key) >= self.max_level(key)
+    def type_unlocked(self, type_key):
+        return self.best_room >= ROOMBA_TYPES[type_key].unlock_room
 
-    def cost(self, key):
-        if key == ROOM:
-            return round(ROOM_COST_BASE * ROOM_COST_GROWTH ** (self.room_level - 1))
+    def roombas_full(self):
+        return len(self.roombas) >= MAX_ROOMBAS
+
+    def roomba_cost(self, type_key=STANDARD):
+        return round(ROOMBA_BASE_COST * ROOMBA_COST_GROWTH ** (len(self.roombas) - 1)
+                     * ROOMBA_TYPES[type_key].price_mult)
+
+    def upgrade_cost(self, r, key):
+        base, growth = UPGRADE_COST[key]
+        return round(base * growth ** r.level(key))
+
+    def upgrade_locked(self, r, key):
+        """True while the upgrade `key` requires hasn't been bought."""
+        need = UPGRADE_REQUIRES.get(key)
+        return need is not None and r.level(need) == 0
+
+    def upgrade_maxed(self, r, key):
+        """True when there is nothing left to buy: maxed out, or not an upgrade for this type."""
+        return key not in r.upgrades or r.level(key) >= UPGRADE_MAX_LEVEL[key]
+
+    def sell_value(self, r):
+        return round(SELL_REFUND * r.invested)
+
+    def cheapest_cost(self, key):
+        """Price of the cheapest purchase of `key` (a standard roomba, or an upgrade on any
+        roomba), or None if there is none left."""
         if key == ROOMBA:
-            return round(100 * 2.4 ** (len(self.roombas) - 1))
-        base, growth = {SPEED: (25, 1.6), POWER: (30, 2.4)}[key]
-        return round(base * growth ** self.levels[key])
+            return None if self.roombas_full() else self.roomba_cost()
+        costs = [self.upgrade_cost(r, key) for r in self.roombas if not self.upgrade_maxed(r, key)]
+        return min(costs) if costs else None
 
-    def buy(self, key, room_size=None):
-        """Attempt a purchase. Returns (success, message). `room_size` is the (width, height)
-        for a newly bought room (defaults to the current room's size)."""
-        if self.is_maxed(key):
+    def _index_of(self, roomba):
+        return next(i for i, r in enumerate(self.roombas) if r is roomba)
+
+    def _log_purchase(self, item, level, cost, **extra):
+        self.level_stats["purchases"].append(
+            {"item": item, "level": level, "cost": cost, "at": self.level_time})
+        self._emit("purchase", item=item, level=level, cost=cost, **extra)
+
+    def buy_roomba(self, type_key=STANDARD):
+        """Buy a new roomba of `type_key`. Returns (success, message)."""
+        kind = ROOMBA_TYPES[type_key]
+        if not self.type_unlocked(type_key):
+            return False, f"{kind.name} unlocks at room {kind.unlock_room}."
+        if self.roombas_full():
             return False, "Already at max."
-        if key == ROOM and not self.can_advance():
-            return False, "Clean this room past the marker on the grime bar first."
-        cost = self.cost(key)
+        cost = self.roomba_cost(type_key)
         if self.money < cost:
             return False, f"Need {fmt_money(cost)}."
-        if key == ROOM:
-            self.money -= cost
-            self._emit("room_advance", cost=cost, summary=self.level_summary())
-            self.set_room_level(self.room_level + 1, *(room_size or (None, None)),
-                                cause="purchase")
-            return True, f"Welcome to room {self.room_level}!"
-        if key == ROOMBA:
-            if not self.spawn_roomba():
-                return False, "No room to place a roomba."
-        else:
-            self.levels[key] += 1
+        if not self.spawn_roomba(type_key, invested=cost):
+            return False, "No room to place a roomba."
         self.money -= cost
-        self.level_stats["purchases"].append(
-            {"item": key, "level": self.level(key), "cost": cost, "at": self.level_time})
-        self._emit("purchase", item=key, level=self.level(key), cost=cost)
-        return True, "Purchased!"
+        self._log_purchase(ROOMBA, len(self.roombas), cost, roomba_type=type_key)
+        return True, f"Bought a {kind.name} roomba!"
+
+    def buy_upgrade(self, roomba, key):
+        """Upgrade one roomba. Returns (success, message)."""
+        if self.upgrade_maxed(roomba, key):
+            return False, "Already at max."
+        if self.upgrade_locked(roomba, key):
+            return False, f"Buy {UPGRADE_REQUIRES[key]} first."
+        cost = self.upgrade_cost(roomba, key)
+        if self.money < cost:
+            return False, f"Need {fmt_money(cost)}."
+        setattr(roomba, f"{key}_level", roomba.level(key) + 1)
+        roomba.invested += cost
+        self.money -= cost
+        self._log_purchase(key, roomba.level(key), cost, roomba=self._index_of(roomba))
+        return True, "Upgraded!"
+
+    def sell_roomba(self, roomba):
+        """Sell a roomba for SELL_REFUND of what was spent on it. Returns (success, message)."""
+        if len(self.roombas) <= 1:
+            return False, "You can't sell your only roomba."
+        refund = self.sell_value(roomba)
+        index = self._index_of(roomba)
+        del self.roombas[index]
+        self.money += refund
+        self._emit("sell", roomba=index, roomba_type=roomba.type, refund=refund,
+                   roombas=len(self.roombas))
+        return True, f"Sold for {fmt_money(refund)}."
 
     def footprint(self, r):
         """Grid cells covered by roomba `r` (its x/y is the footprint's top-left corner)."""
-        ax, ay = cell_of(r.x, r.y)
-        return [(cx, cy) for cy in range(ay, ay + self.roomba_h)
-                for cx in range(ax, ax + self.roomba_w)]
+        return self._cells_at(cell_of(r.x, r.y), r)
 
-    def _fits(self, anchor, me=None):
-        """True if a roomba with its top-left at `anchor` is on open floor and overlaps no other."""
+    def _on_floor(self, anchor, r):
         ax, ay = anchor
-        w, h = self.roomba_w, self.roomba_h
-        for cy in range(ay, ay + h):
-            for cx in range(ax, ax + w):
-                if self.room.is_solid(cx, cy):
-                    return False
+        return not any(self.room.is_solid(cx, cy) for cy in range(ay, ay + r.height)
+                       for cx in range(ax, ax + r.width))
+
+    def _fits(self, anchor, r):
+        """True if roomba `r` with its top-left at `anchor` is on open floor and overlaps no other."""
+        if not self._on_floor(anchor, r):
+            return False
+        ax, ay = anchor
         for o in self.roombas:
-            if o is me:
+            if o is r:
                 continue
             ox, oy = cell_of(o.x, o.y)
-            if ax < ox + w and ox < ax + w and ay < oy + h and oy < ay + h:
+            if ax < ox + o.width and ox < ax + r.width and ay < oy + o.height and oy < ay + r.height:
                 return False
         return True
 
-    def spawn_roomba(self):
-        free = [c for c in self.room.open_cells if self._fits(c)]
+    def _place(self, r):
+        """Put roomba `r` on a random free spot with a random heading. False if nothing fits."""
+        free = [c for c in self.room.open_cells if self._fits(c, r)]
         if not free:
             return False
         x, y = self.rng.choice(free)
-        self.roombas.append(Roomba(float(x), float(y), self.rng.uniform(0, 2 * math.pi)))
-        for cx, cy in self._cells_at((x, y)):
-            self._touch(cx, cy, pay=False)  # placing a roomba cleans under it, but earns nothing
+        r.x, r.y, r.angle = float(x), float(y), self.rng.uniform(0, 2 * math.pi)
+        self.roombas.append(r)
+        for cx, cy in self._cells_at((x, y), r):
+            self._touch(cx, cy, r.power, pay=False)  # placing a roomba cleans under it, but earns nothing
         return True
 
-    def _pick_heading(self, incoming, normal):
-        """Random heading that leaves the surface and isn't a straight reversal."""
+    def spawn_roomba(self, type_key=STANDARD, invested=0.0, **levels):
+        """Add a roomba (`levels`: `{key}_level` upgrade levels) on a random free spot.
+        Returns it, or None if nothing fits."""
+        r = Roomba(0.0, 0.0, 0.0, type_key, invested=invested, **levels)
+        return r if self._place(r) else None
+
+    def _pick_heading(self, incoming, normal, octant_bias=0.0):
+        """Random heading that leaves the surface and isn't a straight reversal. With
+        probability `octant_bias` a candidate is snapped to the nearest of 8 compass directions."""
         nx, ny = normal
         ix, iy = incoming
         for _ in range(64):
             a = self.rng.uniform(0, 2 * math.pi)
+            if octant_bias and self.rng.random() < octant_bias:
+                a = round(a / (math.pi / 4)) * (math.pi / 4)
             vx, vy = math.cos(a), math.sin(a)
             if vx * nx + vy * ny < MIN_WALL_ANGLE:
                 continue
@@ -526,11 +713,58 @@ class Game:
             return a
         return math.atan2(ny, nx)
 
+    def _redirect(self, r):
+        """Turn `r` towards the 8-way line of sight with the most grime; keep going if none has any."""
+        ax, ay = cell_of(r.x, r.y)
+        cx, cy = ax + (r.width - 1) / 2, ay + (r.height - 1) / 2
+        first = max(r.width, r.height) // 2 + 1         # start just outside the footprint
+        best, best_total = None, 0.0
+        for i in range(8):
+            a = i * math.pi / 4
+            sx, sy = math.cos(a), math.sin(a) * ASPECT
+            scale = 1 / max(abs(sx), abs(sy))           # one cell per step along the longer axis
+            seen, total = set(), 0.0
+            for step in range(first, first + REDIRECT_RANGE):
+                cell = cell_of(cx + sx * scale * step, cy + sy * scale * step)
+                if self.room.is_solid(*cell):
+                    break
+                if cell not in seen:
+                    seen.add(cell)
+                    total += self.room.grime[cell[1]][cell[0]]
+            if total > best_total:
+                best, best_total = a, total
+        if best is not None:
+            r.angle = best
+
+    def _burst(self, r, bumped=False):
+        """Boomba burst: clean every floor tile in an on-screen circle around `r`."""
+        radius = r.aoe_radius_at(r.aoe_size_level)
+        if bumped:
+            radius *= r.bump_mult_at(r.bump_level)
+        power = r.aoe_power_at(r.aoe_power_level)
+        ax, ay = cell_of(r.x, r.y)
+        cx, cy = ax + (r.width - 1) / 2, ay + (r.height - 1) / 2
+        ry = radius * ASPECT
+        for y in range(int(cy - ry), int(cy + ry) + 1):
+            for x in range(int(cx - radius), int(cx + radius) + 1):
+                if ((x - cx) / radius) ** 2 + ((y - cy) / ry) ** 2 <= 1 and not self.room.is_solid(x, y):
+                    self._clean(x, y, power)
+
     def _step_roomba(self, r, dt):
+        if r.redirect_level:
+            r.redirect_timer -= dt
+            if r.redirect_timer <= 0:
+                self._redirect(r)
+                r.redirect_timer += r.redirect_interval_at(r.redirect_level)
+        if r.bursts:
+            r.pulse_timer -= dt
+            if r.pulse_timer <= 0:
+                self._burst(r)
+                r.pulse_timer += r.pulse_interval_at(r.pulse_level)
         hx, hy = r.heading
-        dx = hx * self.speed * dt
-        dy = hy * self.speed * dt * ASPECT
-        hit_x = hit_y = False
+        dx = hx * r.speed * dt
+        dy = hy * r.speed * dt * ASPECT
+        hit_x = hit_y = bumped = False
         start = cell_of(r.x, r.y)
 
         # Axes move independently so a roomba can never slip diagonally through a corner.
@@ -539,6 +773,7 @@ class Game:
         target = cell_of(nx, r.y)
         if target != cur and not self._fits(target, r):
             hit_x = True
+            bumped = self._on_floor(target, r)          # floor, so another roomba is in the way
         else:
             r.x = nx
 
@@ -547,6 +782,7 @@ class Game:
         target = cell_of(r.x, ny)
         if target != cur and not self._fits(target, r):
             hit_y = True
+            bumped = bumped or self._on_floor(target, r)
         else:
             r.y = ny
 
@@ -554,39 +790,46 @@ class Game:
             nrm_x = -math.copysign(1, dx) if hit_x else 0.0
             nrm_y = -math.copysign(1, dy) if hit_y else 0.0
             length = math.hypot(nrm_x, nrm_y)
-            r.angle = self._pick_heading((hx, hy), (nrm_x / length, nrm_y / length))
+            r.angle = self._pick_heading((hx, hy), (nrm_x / length, nrm_y / length),
+                                         r.kind.octant_bias)
+            if r.collide_level:
+                self._burst(r, bumped)
+                r.pulse_timer = r.pulse_interval_at(r.pulse_level)  # a burst just happened
 
         after = cell_of(r.x, r.y)
         if after != start:
-            old = set(self._cells_at(start))
-            for cx, cy in self._cells_at(after):
+            old = set(self._cells_at(start, r))
+            for cx, cy in self._cells_at(after, r):
                 if (cx, cy) not in old:
-                    self._touch(cx, cy)
+                    self._touch(cx, cy, r.power)
 
-    def _cells_at(self, anchor):
+    def _cells_at(self, anchor, r):
         ax, ay = anchor
-        return [(cx, cy) for cy in range(ay, ay + self.roomba_h)
-                for cx in range(ax, ax + self.roomba_w)]
+        return [(cx, cy) for cy in range(ay, ay + r.height)
+                for cx in range(ax, ax + r.width)]
 
-    def _touch(self, cx, cy, pay=True):
-        """A roomba has newly covered tile (cx, cy): clean `power` grime off it."""
-        g = self.room.grime[cy][cx]
-        if pay:
-            self.touches += 1
-        if g <= 0:
-            return
-        cleaned = min(g, self.power)
-        self.room.grime[cy][cx] = g - cleaned
-        if pay:
-            self.touches_dirty += 1
+    def _clean(self, cx, cy, power, pay=True):
+        """Remove up to `power` grime from tile (cx, cy); the grime removed is paid out unless
+        `pay` is False. Returns the amount removed."""
+        cleaned = min(self.room.grime[cy][cx], power)
+        self.room.grime[cy][cx] -= cleaned
+        if pay and cleaned > 0:
             self.grime_cleaned += cleaned
             earned = cleaned * VALUE_PER_GRIME
             self.money += earned
             self.lifetime_earned += earned
+        return cleaned
 
-    def touch_rate(self):
-        """Average tiles newly touched per second by one roomba, over random headings."""
-        return self.speed * (2 / math.pi) * (self.roomba_h + ASPECT * self.roomba_w)
+    def _touch(self, cx, cy, power, pay=True):
+        """A roomba has newly covered tile (cx, cy): clean `power` grime off it."""
+        if pay:
+            self.touches += 1
+        if self._clean(cx, cy, power, pay) > 0 and pay:
+            self.touches_dirty += 1
+
+    def touch_rate(self, r):
+        """Average tiles newly touched per second by roomba `r`, over random headings."""
+        return r.speed * (2 / math.pi) * (r.height + ASPECT * r.width)
 
     def update(self, dt):
         if dt <= 0:
@@ -604,6 +847,19 @@ class Game:
         self._track_level(dt)
         blend = 1 - math.exp(-dt / 10.0)
         self.income_per_sec += ((self.lifetime_earned - before) / dt - self.income_per_sec) * blend
+        self._update_advance(dt)
+
+    def _update_advance(self, dt):
+        """Fill the room timer while grime is under the threshold, drain it slowly otherwise;
+        entering the next room when it is full."""
+        if self.can_advance():
+            self.advance_progress = min(ADVANCE_SECONDS, self.advance_progress + dt)
+        else:
+            self.advance_progress = max(0.0, self.advance_progress - dt * ADVANCE_DRAIN)
+        if self.advance_progress >= ADVANCE_SECONDS:
+            self._emit("room_advance", summary=self.level_summary())
+            size = self.room_size_provider() if self.room_size_provider else (None, None)
+            self.set_room_level(self.room_level + 1, *size, cause="advance")
 
     def simulate_offline(self, elapsed):
         """Statistically fast-forward `elapsed` real seconds at the offline rate.
@@ -624,9 +880,10 @@ class Game:
             if total <= 0:
                 continue
             # Statistical stand-in for live play: never clears faster than random touching could.
-            touches = self.touch_rate() * len(self.roombas) * step
+            touch_rates = [self.touch_rate(r) * step for r in self.roombas]
+            touches = sum(touch_rates)
             mean = total / len(cells)
-            removed = min(touches * min(self.power, mean),
+            removed = min(sum(t * min(r.power, mean) for t, r in zip(touch_rates, self.roombas)),
                           total * (1 - math.exp(-touches / len(cells))))
             keep = 1 - removed / total
             for x, y in cells:
@@ -644,11 +901,14 @@ class Game:
             "money": self.money,
             "lifetime_earned": self.lifetime_earned,
             "play_time": self.play_time,
-            "levels": dict(self.levels),
             "room_level": self.room_level,
+            "best_room": self.best_room,
             "level_time": self.level_time,
             "room": self.room.to_dict(),
-            "roombas": [{"x": r.x, "y": r.y, "angle": r.angle} for r in self.roombas],
+            "roombas": [{"x": r.x, "y": r.y, "angle": r.angle, "type": r.type,
+                         "invested": r.invested,
+                         **{f"{key}_level": r.level(key) for key in UPGRADES}}
+                        for r in self.roombas],
             "grime": [[round(g, 3) for g in row] for row in self.room.grime],
             "settings": self.settings.to_dict(),
         }
@@ -662,10 +922,10 @@ class Game:
         game.money = max(0.0, float(_finite(data["money"])))
         game.lifetime_earned = max(0.0, float(_finite(data["lifetime_earned"])))
         game.play_time = max(0.0, float(_finite(data.get("play_time", 0))))
-        for key, cap in ((SPEED, SPEED_MAX_LEVEL), (POWER, POWER_MAX_LEVEL)):
-            game.levels[key] = int(clamp(int(data["levels"][key]), 0, cap))
 
         game.room_level = int(clamp(_int(data.get("room_level", 1)), 1, MAX_ROOM_LEVEL))
+        game.best_room = int(clamp(_int(data.get("best_room", game.room_level)),
+                                   game.room_level, MAX_ROOM_LEVEL))
         room = game.room
         room.grime_rate = grime_rate_for_level(game.room_level)
         game.level_time = max(0.0, float(_finite(data.get("level_time", 0))))
@@ -674,13 +934,23 @@ class Game:
             for x, y in room.open_cells:
                 room.grime[y][x] = clamp(float(_finite(grime[y][x])), 0.0, MAX_GRIME)
 
+        # Saves from before per-roomba upgrades kept one speed/power level for everyone.
+        legacy = data.get("levels", {})
         game.roombas = []
         for entry in data["roombas"][:MAX_ROOMBAS]:
             x, y, angle = (float(_finite(entry[k])) for k in ("x", "y", "angle"))
-            if game._fits(cell_of(x, y)):
-                game.roombas.append(Roomba(x, y, angle))
+            type_key = entry.get("type", STANDARD)
+            if type_key not in ROOMBA_TYPES:
+                type_key = STANDARD
+            levels = {f"{key}_level": int(clamp(int(entry.get(f"{key}_level", legacy.get(key, 0))),
+                                                0, UPGRADE_MAX_LEVEL[key]))
+                      if key in ROOMBA_TYPES[type_key].upgrades else 0 for key in UPGRADES}
+            invested = max(0.0, float(_finite(entry.get("invested", 0.0))))
+            r = Roomba(x, y, angle, type_key, invested=invested, **levels)
+            if game._fits(cell_of(x, y), r):
+                game.roombas.append(r)
             else:
-                game.spawn_roomba()
+                game.spawn_roomba(type_key, invested, **levels)
         if not game.roombas:
             game.spawn_roomba()
         return game

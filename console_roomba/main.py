@@ -81,7 +81,8 @@ def run_simulation(args, parser):
     else:
         status = "finished"
     print(f"{status}: room {g.room_level}, earned {fmt_money(g.lifetime_earned)}, "
-          f"{len(g.roombas)} roombas, speed {g.levels['speed']}, power {g.levels['power']}, "
+          f"{len(g.roombas)} roombas, speed levels {sum(r.speed_level for r in g.roombas)}, "
+          f"power levels {sum(r.power_level for r in g.roombas)}, "
           f"{result['purchases']} purchases")
     if result["log_error"]:
         print(f"game log failed: {result['log_error']}", file=sys.stderr)
@@ -101,7 +102,7 @@ def main(argv=None):
     parser.add_argument("--no-log", action="store_true", help="don't write a game log")
     parser.add_argument("--sim", type=int, choices=sorted(sim.SIMS), metavar="N",
                         help="run headless simulation N instead of the game (1 = naive baseline: buy "
-                             "everything affordable; 2 = rooms at once, upgrades in a fixed order; "
+                             "everything affordable; 2 = upgrades in a fixed order; "
                              "both run 1 game-hour)")
     parser.add_argument("--seed", type=int, help="RNG seed for --sim (default: %d)" % sim.DEFAULT_SEED)
     parser.add_argument("--size", type=int, nargs=2, metavar=("W", "H"),

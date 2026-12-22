@@ -4,10 +4,11 @@ Both sims run without UI or real-time pacing and are fully determined by seed, r
 constants.
 
 Sim 1 ("naive"): buys whatever it can afford, in a fixed priority order
-(new room > new roomba > speed > power).
+(roomba > speed > power; upgrades go to the roomba with the lowest level).
 
-Sim 2 ("ordered"): buys rooms as soon as they are clearable and affordable; everything else
-strictly in SIM2_ORDER (waiting for money rather than skipping ahead).
+Sim 2 ("ordered"): buys strictly in SIM2_ORDER (waiting for money rather than skipping ahead).
+
+Rooms advance on their own (see Game.update), so neither policy deals with them.
 """
 
 import sys
@@ -21,13 +22,13 @@ WATCH_EVERY = 10                    # ticks between watch() calls
 DEFAULT_SEED = 1
 DEFAULT_SIZE = (131, 50)            # matches a full-screen terminal; fixed so runs are comparable
 # Tie-breaker when several purchases are affordable: first match wins, then re-evaluate.
-BUY_PRIORITY = (G.ROOM, G.ROOMBA, G.SPEED, G.POWER)
+BUY_PRIORITY = (G.ROOMBA, G.SPEED, G.POWER)
 
-# Sim 2 purchase order, one letter per purchase: R = next roomba, S = next speed level,
-# P = next power level (levels within an item are always bought in ascending order).
-# Planned by always buying the item with the lowest price per % of cleaning capacity gained
-# (capacity = roombas * speed * power). Re-plan with dev_tools/sim2_model.py and
-# dev_tools/sim2_eval.py after balance changes.
+# Sim 2 purchase order, one letter per step: R = next roomba, S = next speed level,
+# P = next power level, the latter two for every roomba owned at that moment (see OrderedBuyer).
+# Planned for global upgrade levels by always buying the item with the lowest price per % of
+# cleaning capacity gained (capacity = roombas * speed * power); not re-planned since upgrades
+# became per-roomba. Re-plan with dev_tools/sim2_model.py and dev_tools/sim2_eval.py.
 SIM2_ORDER_CODE = "PRSPSRSPSSRPSSRPSSRPSSRSSRSS"
 LETTER_ITEM = {"R": G.ROOMBA, "S": G.SPEED, "P": G.POWER}
 
@@ -58,12 +59,28 @@ def validate_size(width, height):
                          f"{G.MIN_ROOM_H}-{G.MAX_ROOM_H} tall, got {width}x{height}")
 
 
+def next_upgrade_target(game, key):
+    """The roomba with the lowest `key` level that can still be upgraded (first on ties)."""
+    open_ = [r for r in game.roombas if not game.upgrade_maxed(r, key)]
+    return min(open_, key=lambda r: r.level(key), default=None)
+
+
 def buy_everything(game):
-    """Spend money in BUY_PRIORITY order until nothing more can be bought. Returns the count."""
+    """Spend money in BUY_PRIORITY order until nothing more can be bought. Returns the count.
+
+    Upgrades go to the roomba with the lowest level of that stat, so levels stay even.
+    """
     bought = 0
     while True:
         for key in BUY_PRIORITY:
-            if not game.is_maxed(key) and game.money >= game.cost(key) and game.buy(key)[0]:
+            if key == G.ROOMBA:
+                ok = (not game.roombas_full() and game.money >= game.roomba_cost()
+                      and game.buy_roomba()[0])
+            else:
+                r = next_upgrade_target(game, key)
+                ok = (r is not None and game.money >= game.upgrade_cost(r, key)
+                      and game.buy_upgrade(r, key)[0])
+            if ok:
                 bought += 1
                 break
         else:
@@ -71,34 +88,41 @@ def buy_everything(game):
 
 
 class OrderedBuyer:
-    """Sim 2 policy: room as soon as it can be bought, then the next item of `order` only.
+    """Sim 2 policy: only ever the next letter of `order`, waiting for money rather than
+    skipping ahead.
 
-    If an item can never be bought for a reason other than money (e.g. no space for another
-    roomba), it is skipped rather than stalling the run.
+    R buys a roomba. S / P raise that stat by one level on every roomba owned at that moment
+    (one purchase each, in roomba order), so each letter is a whole tier. A purchase that can
+    never succeed for a reason other than money (e.g. no space for another roomba) is skipped
+    rather than stalling the run.
     """
 
     def __init__(self, order):
         self.order = tuple(order)
         self.index = 0
+        self.queue = []             # pending (item, roomba or None) from the current letter
 
     def __call__(self, game):
         bought = 0
         while True:
-            if game.can_advance() and not game.is_maxed(G.ROOM) and game.money >= game.cost(G.ROOM):
-                if game.buy(G.ROOM)[0]:
-                    bought += 1
-                    continue
-            if self.index >= len(self.order):
-                return bought
-            item = self.order[self.index]
-            if game.is_maxed(item):
+            if not self.queue:
+                if self.index >= len(self.order):
+                    return bought
+                item = self.order[self.index]
                 self.index += 1
+                if item == G.ROOMBA:
+                    self.queue = [(item, None)]
+                else:
+                    self.queue = [(item, r) for r in game.roombas
+                                  if not game.upgrade_maxed(r, item)]
                 continue
-            if game.money < game.cost(item):
+            item, r = self.queue[0]
+            cost = game.roomba_cost() if item == G.ROOMBA else game.upgrade_cost(r, item)
+            if game.money < cost:
                 return bought
-            self.index += 1             # on failure (no space) the item is skipped
-            if game.buy(item)[0]:
-                bought += 1
+            self.queue.pop(0)           # on failure (no space) the purchase is skipped
+            ok = game.buy_roomba()[0] if item == G.ROOMBA else game.buy_upgrade(r, item)[0]
+            bought += ok
 
 
 class ProgressBar:
@@ -186,11 +210,10 @@ def run_sim1(**kwargs):
 
 
 def run_sim2(order=None, **kwargs):
-    """Ordered baseline: rooms immediately, everything else in SIM2_ORDER (or `order`)."""
+    """Ordered baseline: purchases strictly in SIM2_ORDER (or `order`)."""
     order = SIM2_ORDER if order is None else tuple(order)
     code = "".join(next(c for c, v in LETTER_ITEM.items() if v == item) for item in order)
-    return run_sim(2, "ordered", OrderedBuyer(order),
-                   {"room_policy": "immediately", "order": code}, **kwargs)
+    return run_sim(2, "ordered", OrderedBuyer(order), {"order": code}, **kwargs)
 
 
 SIMS = {1: run_sim1, 2: run_sim2}

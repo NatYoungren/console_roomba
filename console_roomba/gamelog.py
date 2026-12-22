@@ -4,10 +4,14 @@ Record kinds (the "event" field):
   session_start  constants/config, settings, initial snapshot, offline-progress report,
                  "sim" (parameters of a scripted simulation run, else null)
   snapshot       full state + cumulative counters + "interval" rates since the previous snapshot
-  purchase       an upgrade/roomba bought (item, new level, cost)
-  room_advance   next room bought; "summary" describes the room that was just finished
-  room_new       a fresh room was generated (cause: purchase / debug)
-  threshold_reached  the room first became clearable
+  purchase       a roomba or one roomba's upgrade bought (item = roomba/speed/power, cost; for
+                 "roomba": new roomba count + roomba_type; for upgrades: that roomba's new level
+                 + its index in the snapshot's "equipment" list)
+  sell           a roomba sold (index it had, roomba_type, refund, roombas left)
+  room_advance   the grime stayed under the threshold long enough to enter the next room;
+                 "summary" describes the room that was just finished
+  room_new       a fresh room was generated (cause: advance / debug)
+  threshold_reached  grime first dropped under the threshold
   debug_cash     the $ debug key was used (money is excluded from lifetime_earned)
   session_end    final snapshot
 Every record also carries wall-clock time, session time, play_time, level_time, room_level,
@@ -34,11 +38,13 @@ def _config():
     names = (
         "ROOMBA_W", "ROOMBA_H", "MAX_GRIME", "BASE_GRIME_RATE", "RATE_GROWTH", "VALUE_PER_GRIME",
         "START_GRIME", "THRESHOLD_START", "THRESHOLD_PER_MINUTE", "THRESHOLD_MAX",
-        "MAX_ROOM_LEVEL", "ROOM_COST_BASE", "ROOM_COST_GROWTH", "BASE_SPEED", "SPEED_STEP",
+        "MAX_ROOM_LEVEL", "ADVANCE_SECONDS", "ADVANCE_DRAIN", "BASE_SPEED", "SPEED_STEP",
         "SPEED_MAX_LEVEL", "BASE_POWER", "POWER_STEP", "POWER_MAX_LEVEL", "MAX_ROOMBAS",
-        "OFFLINE_CAP_SECONDS",
+        "OFFLINE_CAP_SECONDS", "SELL_REFUND", "ROOMBA_BASE_COST", "ROOMBA_COST_GROWTH",
+        "UPGRADE_COST",
     )
     config = {name: getattr(G, name) for name in names}
+    config["roomba_types"] = {k: vars(t) for k, t in G.ROOMBA_TYPES.items()}
     config["regrowth_by_level"] = [G.grime_rate_for_level(n) for n in range(1, 21)]
     return config
 

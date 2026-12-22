@@ -1,7 +1,7 @@
 """Roomba glyph layouts per footprint size.
 
-Sizes without an entry are drawn filled with FALLBACK, so changing
-ROOMBA_W/ROOMBA_H in game.py never breaks rendering.
+Sizes without an entry are drawn filled with FALLBACK, so changing a roomba type's
+size in game.py never breaks rendering.
 """
 
 import locale
@@ -13,6 +13,9 @@ SHAPES_UNICODE = {
     (1, 1): ["@"],
     (2, 2): ["▛▜",
              "▙▟"],
+    (3, 3): ["▛▀▜",
+             "▌+▐",
+             "▙▄▟"],
     (4, 2): ["╭──╮",
              "╰──╯"],
 }
@@ -22,6 +25,9 @@ SHAPES_ASCII = {
     (1, 1): ["@"],
     (2, 2): ["/\\",
              "\\/"],
+    (3, 3): ["/-\\",
+             "|+|",
+             "\\-/"],
     (4, 2): ["/--\\",
              "\\--/"],
 }
